@@ -56,10 +56,11 @@ pub enum SortField {
     Score,
     /// Sort by a document field value.
     Field {
-        /// Field name to sort by. Through `Engine::search`, a `Geo` or a
-        /// `Geo3d` field fails the search with `InvalidArgument` (Issue
-        /// #2143): points have no order of their own, so they are sorted by
-        /// [`Distance`](Self::Distance).
+        /// Field name to sort by: `_id`, or a stored field. Through
+        /// `Engine::search`, a field that is unknown or not stored fails the
+        /// search with `InvalidArgument` (Issue #2143). So does a vector
+        /// field, and a `Geo` or a `Geo3d` one: points have no order of their
+        /// own, so they are sorted by [`Distance`](Self::Distance).
         name: String,
         /// Sort order.
         order: SortOrder,

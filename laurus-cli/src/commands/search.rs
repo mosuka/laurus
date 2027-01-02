@@ -14,7 +14,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use laurus::vector::Vector;
-use laurus::{GroupBy, RescoreOptions, SearchRequestBuilder, SearchResponse};
+use laurus::{GroupBy, RescoreOptions, SearchRequestBuilder, SearchResponse, SortField, SortOrder};
 
 use crate::cli::SearchCommand;
 use crate::context;
@@ -63,11 +63,33 @@ pub(crate) async fn execute(cmd: &SearchCommand, index_dir: &Path) -> Result<Sea
     if let Some(spell_correction) = &cmd.spell_correction {
         builder = builder.spell_correction(spell_correction.clone());
     }
+    if let Some(sort_by) = sort_by(cmd) {
+        builder = builder.sort_by(sort_by);
+    }
+    if let (Some(field), Some(center)) = (&cmd.distance, cmd.distance_center) {
+        builder = builder.distance(field.clone(), center);
+    }
 
     engine
         .search(builder.build())
         .await
         .context("Failed to execute search")
+}
+
+/// The sort the `--sort-*` flags ask for, if any (Issue #2143): by distance
+/// with `--sort-center`, by the field's value without it. clap enforces that
+/// the other flags come with `--sort-by`; the engine validates the values.
+fn sort_by(cmd: &SearchCommand) -> Option<SortField> {
+    let field = cmd.sort_by.clone()?;
+    let order = cmd.sort_order.unwrap_or(SortOrder::Asc);
+    Some(match cmd.sort_center {
+        Some(center) => SortField::Distance {
+            field,
+            center,
+            order,
+        },
+        None => SortField::Field { name: field, order },
+    })
 }
 
 /// The rescore the `--rescore-*` flags ask for, if any (Issue #1351).
@@ -162,6 +184,11 @@ tokenizer = { type = "ngram", min_gram = 2, max_gram = 2 }
             group_size: None,
             track_total_hits: None,
             spell_correction: None,
+            sort_by: None,
+            sort_center: None,
+            sort_order: None,
+            distance: None,
+            distance_center: None,
         }
     }
 
@@ -715,5 +742,176 @@ distance = "DotProduct"
         .collect();
         groups.sort();
         assert_eq!(groups, [("a".to_string(), 1), ("b".to_string(), 0)]);
+    }
+
+    /// Issue #2143: the `--sort-*` flags order the results by distance or by
+    /// a field's value, `--distance` returns the distance without ordering
+    /// them, and the engine checks both.
+    #[tokio::test]
+    async fn search_sorts_and_returns_the_distance() {
+        use clap::Parser;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("schema.toml"),
+            "[fields.title.Text]\n\n[fields.year.Integer]\n\n[fields.location.Geo]\n\n\
+             [fields.position.Geo3d]\n",
+        )
+        .unwrap();
+        let engine = context::open_index(dir.path()).await.unwrap();
+        // On the meridian and on the x axis, 1 degree and 1 meter apart. By
+        // score, the shortest title first: b, c, a. `d` has no point.
+        for (id, title, year, at) in [
+            ("a", "rust one two three", 2022, Some(-1.0)),
+            ("b", "rust", 2020, Some(-3.0)),
+            ("c", "rust one", 2021, Some(-2.0)),
+            ("d", "rust one two", 2023, None),
+        ] {
+            let mut doc = laurus::Document::builder()
+                .add_text("title", title)
+                .add_field("year", year);
+            if let Some(at) = at {
+                doc = doc
+                    .add_field("location", laurus::GeoPoint::new(at, 0.0))
+                    .add_field("position", laurus::GeoEcefPoint::new(at, 0.0, 0.0));
+            }
+            engine.put_document(id, doc.build()).await.unwrap();
+        }
+        engine.commit().await.unwrap();
+        drop(engine);
+
+        let search = async |args: &[&str]| {
+            let cmd = SearchCommand::try_parse_from(["search"].iter().chain(args)).unwrap();
+            let results = execute(&cmd, dir.path()).await?.results;
+            let (ids, distances): (Vec<String>, Vec<Option<f64>>) =
+                results.into_iter().map(|r| (r.id, r.distance)).unzip();
+            anyhow::Ok((ids.join(" "), distances))
+        };
+        let near = [
+            "title:rust",
+            "--sort-by",
+            "position",
+            "--sort-center",
+            "-1,0,0",
+        ];
+        assert_eq!(
+            search(&near).await.unwrap(),
+            (
+                "a c b d".to_string(),
+                vec![Some(0.0), Some(1.0), Some(2.0), None]
+            )
+        );
+        let far = [&near[..], &["--sort-order", "desc"]].concat();
+        assert_eq!(
+            search(&far).await.unwrap(),
+            (
+                "b c a d".to_string(),
+                vec![Some(2.0), Some(1.0), Some(0.0), None]
+            )
+        );
+        let (ids, distances) = search(&[
+            "title:rust",
+            "--sort-by",
+            "location",
+            "--sort-center",
+            "-1, 0",
+        ])
+        .await
+        .unwrap();
+        assert_eq!(ids, "a c b d");
+        let degree = distances[1].unwrap();
+        assert!((degree - 111_194.9).abs() < 1.0, "{degree}");
+        assert_eq!(
+            search(&["title:rust", "--sort-by", "year"]).await.unwrap(),
+            ("b c a d".to_string(), vec![None; 4])
+        );
+        // By score, with the distance of each.
+        assert_eq!(
+            search(&[
+                "title:rust",
+                "--distance",
+                "position",
+                "--distance-center",
+                "-1,0,0"
+            ])
+            .await
+            .unwrap(),
+            (
+                "b c d a".to_string(),
+                vec![Some(2.0), Some(1.0), None, Some(0.0)]
+            )
+        );
+
+        for (args, expected) in [
+            (
+                &["title:rust", "--sort-by", "yaer"][..],
+                "sort_by: unknown field 'yaer'",
+            ),
+            (&["title:rust", "--sort-by", ""], "unknown field ''"),
+            (
+                &["title:rust", "--sort-by", "location"],
+                "which have no order of their own; give a center",
+            ),
+            (
+                &[
+                    "title:rust",
+                    "--sort-by",
+                    "location",
+                    "--sort-center",
+                    "91,0",
+                ],
+                "the center's latitude must be between -90 and 90",
+            ),
+        ] {
+            let error = format!("{:#}", search(args).await.unwrap_err());
+            assert!(error.contains(expected), "{args:?}: {error}");
+        }
+    }
+
+    /// Issue #2143: a center and an order need the flag they belong to, and
+    /// what is not one is refused before the index is opened.
+    #[test]
+    fn sort_and_distance_flags_must_come_together() {
+        use clap::Parser;
+
+        let parse = |args: &[&str]| {
+            SearchCommand::try_parse_from(["search", "title:rust"].iter().chain(args))
+        };
+        for args in [
+            &["--sort-center", "1,2"][..],
+            &["--sort-order", "desc"],
+            &["--distance", "location"],
+            &["--distance-center", "1,2"],
+        ] {
+            let error = parse(args).map(drop).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::MissingRequiredArgument,
+                "{args:?}: {error}"
+            );
+        }
+        for center in ["", "35.5", "35.5,", "35.5;139.5", "1,2,3,4", "a,b"] {
+            for flags in [
+                ["--sort-by", "location", "--sort-center"],
+                ["--distance", "location", "--distance-center"],
+            ] {
+                let error = parse(&[&flags[..], &[center]].concat())
+                    .map(drop)
+                    .unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("expected LAT,LON for a Geo field"),
+                    "{center:?}: {error}"
+                );
+            }
+        }
+        let error = parse(&["--sort-by", "year", "--sort-order", "down"]).map(drop);
+        let error = error.unwrap_err().to_string();
+        assert!(error.contains("expected asc or desc"), "{error}");
+        for (order, expected) in [("asc", SortOrder::Asc), ("DESC", SortOrder::Desc)] {
+            let cmd = parse(&["--sort-by", "year", "--sort-order", order]).unwrap();
+            assert_eq!(cmd.sort_order, Some(expected));
+        }
     }
 }

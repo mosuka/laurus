@@ -465,7 +465,81 @@ it to `null` means `"asc"`. These are not the gRPC names such as
 `field`, and any other `order`, are rejected with `400 Bad Request`
 (Issues #1476, #1524). A server older than this fix sorted ascending for any
 other `order`, such as `"DESC"`, and sorted by score when `sort_by` had no
-string `field`. `sort_by` applies only to a request with a `query`.
+string `field`.
+
+The field is `_id` or a stored field. One that is unknown, not stored, or of
+vectors is rejected with `400 Bad Request` (Issue #2143). An older server
+returned the hits in the order in which they were written:
+
+```json
+{"error":{"code":400,"message":"Invalid argument: sort_by: unknown field 'yaer'"}}
+```
+
+The hits of a search with a vector part, in `query` or `query_vectors`, are
+ordered by score, so a `sort_by` with a `field` is rejected there
+(Issue #2143). An older server ignored it and returned them by score:
+
+```json
+{"error":{"code":400,"message":"Invalid argument: sort_by: cannot be combined with a vector query, whose results are ordered by score"}}
+```
+
+#### Search Sorted by Distance
+
+With a `center`, `sort_by` sorts the hits by the distance of a `Geo` or
+`Geo3d` field's points from it, nearest first unless `order` is `"desc"`
+(Issue #2143). `center` is a point as a document has it: `lat` and `lon` in
+degrees for a `Geo` field, or `x`, `y` and `z` in meters for a `Geo3d` one.
+
+```bash
+curl -X POST http://localhost:8080/v1/search \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "query": "category:cafe",
+    "limit": 10,
+    "lexical_params": {
+      "sort_by": {"field": "location", "center": {"lat": 35.6812, "lon": 139.7671}}
+    }
+  }'
+```
+
+Each hit gains its `"distance"`, in meters. A document with several points is
+as far as its closest one, and one without a point, such as `online` here,
+comes last in both orders and has no `"distance"`:
+
+```json
+{"results":[{"distance":209.49688969506573,"fields":{"category":"cafe","location":{"latitude":35.682,"longitude":139.765},"opened":2015},"id":"marunouchi","score":0.009999999776482582},{"distance":1073.2472049841074,"fields":{"category":"cafe","location":{"latitude":35.6717,"longitude":139.765},"opened":2023},"id":"ginza","score":0.009999999776482582},{"distance":3774.7006110803723,"fields":{"category":"cafe","location":{"latitude":35.7141,"longitude":139.7774},"opened":2019},"id":"ueno","score":0.009999999776482582},{"fields":{"category":"cafe","opened":2021},"id":"online","score":0.009999999776482582}]}
+```
+
+To get the distances without sorting by them, ask for them with `distance`,
+which takes the same `field` and `center`. Any search takes it, a vector or a
+hybrid one included, and its hits stay in the order they have without it:
+
+```bash
+curl -X POST http://localhost:8080/v1/search \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "query": "category:cafe",
+    "limit": 10,
+    "distance": {"field": "location", "center": {"lat": 35.6812, "lon": 139.7671}}
+  }'
+```
+
+With both, the hits carry the distance that `distance` asks for. A `center`
+that is not a point, or is out of range, is rejected with `400 Bad Request`:
+
+```json
+{"error":{"code":400,"message":"lexical_params: sort_by: center must be a latitude from -90 to 90 and a longitude from -180 to 180 (\"lat\", \"lon\"), or \"x\", \"y\" and \"z\", got {\"lat\":139.7671,\"lon\":35.6812}"}}
+```
+
+So is a `sort_by` of a `Geo` or `Geo3d` field without a `center`, which used
+to sort a `Geo` field by latitude:
+
+```json
+{"error":{"code":400,"message":"Invalid argument: sort_by: field 'location' holds points, which have no order of their own; give a center to sort by their distance from it"}}
+```
+
+See [Sorting by Distance](../concepts/search/lexical_search.md#sorting-by-distance)
+for the rules, and for when `geo_nearest` is the better choice.
 
 #### Search with Field Boosts
 

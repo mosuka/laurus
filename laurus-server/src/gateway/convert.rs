@@ -1472,6 +1472,7 @@ pub fn json_to_proto_search_request(json: &Value) -> Result<v1::SearchRequest, S
             "track_total_hits",
             "spell_correction",
             "allow_partial_results",
+            "distance",
         ],
     )?;
     let query = json_optional_str(json, "query")?.unwrap_or("").to_string();
@@ -1569,6 +1570,14 @@ pub fn json_to_proto_search_request(json: &Value) -> Result<v1::SearchRequest, S
     // read as absent (Issues #1511, #1980).
     let allow_partial_results = json_optional_bool(json, "allow_partial_results")?.unwrap_or(false);
 
+    // A malformed `distance` is rejected (400) rather than dropped: see
+    // `sort::distance_from_json` (Issue #2143).
+    let distance = json
+        .get("distance")
+        .filter(|v| !v.is_null())
+        .map(crate::convert::sort::distance_from_json)
+        .transpose()?;
+
     Ok(v1::SearchRequest {
         query,
         query_vectors,
@@ -1584,6 +1593,7 @@ pub fn json_to_proto_search_request(json: &Value) -> Result<v1::SearchRequest, S
         track_total_hits,
         spell_correction,
         allow_partial_results,
+        distance,
     })
 }
 
@@ -1661,7 +1671,7 @@ fn json_to_query_vector(json: &Value) -> Result<v1::QueryVector, String> {
 /// `null` but not `true` or `false`, instead of searching serially (Issue
 /// #1511; see [`json_optional_bool`]), or when `min_score` is present and
 /// not `null` but not a number, instead of `0.0`, or `sort_by` is invalid
-/// (Issue #1524; see [`json_to_sort_spec`]).
+/// (Issue #1524; see [`crate::convert::sort::sort_by_from_json`]).
 fn json_to_lexical_params(obj: &Map<String, Value>) -> Result<v1::LexicalParams, String> {
     reject_unknown_keys(
         obj,
@@ -1677,48 +1687,12 @@ fn json_to_lexical_params(obj: &Map<String, Value>) -> Result<v1::LexicalParams,
         parallel: json_optional_bool(obj, "parallel")
             .map_err(error)?
             .unwrap_or(false),
-        sort_by: json_optional_object(obj, "sort_by")
-            .map_err(error)?
-            .map(json_to_sort_spec)
+        sort_by: obj
+            .get("sort_by")
+            .filter(|v| !v.is_null())
+            .map(crate::convert::sort::sort_by_from_json)
             .transpose()
             .map_err(error)?,
-    })
-}
-
-/// Converts a JSON `sort_by` object (`{"field": "year", "order": "desc"}`)
-/// to proto `SortSpec`.
-///
-/// `order` is `"asc"` or `"desc"`, matched case-insensitively like the
-/// other enum strings; absent or `null` is ascending. An empty `field`
-/// means a sort by score, as over gRPC.
-///
-/// # Errors
-///
-/// Returns an error when `field` is not a string, absent or `null`
-/// included, or `order` is present and not `null` but not `"asc"` or
-/// `"desc"`. A `sort_by` without a string `field` used to be dropped and
-/// any other `order`, such as `"DESC"`, sorted ascending (Issues #1476,
-/// #1524).
-fn json_to_sort_spec(obj: &Map<String, Value>) -> Result<v1::SortSpec, String> {
-    reject_unknown_keys(obj, "sort_by", &["field", "order"])?;
-    let error = |message: String| format!("sort_by: {message}");
-    let field = json_optional_str(obj, "field")
-        .map_err(error)?
-        .ok_or_else(|| error("field must be a string".to_string()))?
-        .to_string();
-    let order = match obj.get("order") {
-        None | Some(Value::Null) => v1::SortOrder::Asc,
-        Some(Value::String(s)) if s.eq_ignore_ascii_case("asc") => v1::SortOrder::Asc,
-        Some(Value::String(s)) if s.eq_ignore_ascii_case("desc") => v1::SortOrder::Desc,
-        Some(other) => {
-            return Err(error(format!(
-                "order must be \"asc\" or \"desc\", got {other}"
-            )));
-        }
-    };
-    Ok(v1::SortSpec {
-        field,
-        order: order as i32,
     })
 }
 
@@ -1794,12 +1768,16 @@ fn json_to_vector_params(json: &Value) -> Result<v1::VectorParams, String> {
 ///
 /// A grouped search's result also carries `"group_key"` (when set) and
 /// `"inner_hits"` (when non-empty, each converted the same way), so an
-/// ungrouped result's shape is unchanged (Issue #1297).
+/// ungrouped result's shape is unchanged (Issue #1297). `"distance"`, in
+/// meters, is added only when the result has one (Issue #2143).
 pub fn proto_search_result_to_json(result: &v1::SearchResult) -> Value {
     let mut obj = json!({
         "id": result.id,
         "score": result.score,
     });
+    if let Some(distance) = result.distance {
+        obj["distance"] = json!(distance);
+    }
     if let Some(doc) = &result.document {
         obj["fields"] = Value::Object(proto_document_fields_to_json(doc));
     }
@@ -2971,6 +2949,24 @@ mod tests {
         });
         assert!(ungrouped.get("group_key").is_none(), "{ungrouped}");
         assert!(ungrouped.get("inner_hits").is_none(), "{ungrouped}");
+    }
+
+    /// Issue #2143: `"distance"` is there only when the hit has one, 0
+    /// included, and on a group's inner hits too.
+    #[test]
+    fn test_proto_search_result_to_json_includes_the_distance_when_present() {
+        let hit = |distance| v1::SearchResult {
+            id: "a".to_string(),
+            distance,
+            ..Default::default()
+        };
+        let json = proto_search_result_to_json(&v1::SearchResult {
+            inner_hits: vec![hit(Some(0.0)), hit(None)],
+            ..hit(Some(420.5))
+        });
+        assert_eq!(json["distance"], json!(420.5));
+        assert_eq!(json["inner_hits"][0]["distance"], json!(0.0));
+        assert!(json["inner_hits"][1].get("distance").is_none(), "{json}");
     }
 
     /// Issues #1455 and #1472: without a total, the search body is
@@ -4292,7 +4288,8 @@ mod tests {
             sort_by,
             Some(v1::SortSpec {
                 field: "year".to_string(),
-                order: asc
+                order: asc,
+                center: None,
             })
         );
         // An empty field is a sort by score, as over gRPC.
@@ -4969,12 +4966,13 @@ mod tests {
                                   "return_entire_field_if_no_highlight": false},
                     "rescore": {"window_size": 10,
                                 "late_interaction": {"field": "m", "text": "q"}},
-                    "group_by": {"field": "i", "group_size": 2}
+                    "group_by": {"field": "i", "group_size": 2},
+                    "distance": {"field": "g", "center": {"lat": 35.0, "lon": 139.0}}
                 }),
                 read: |b| json_to_proto_search_request(b).map(drop),
                 names: &["/field_boosts"],
                 not_read: &[],
-                objects: 11,
+                objects: 13,
             },
             FullBody {
                 name: "a search with weighted_sum and a vector rescore",
@@ -4991,12 +4989,14 @@ mod tests {
             FullBody {
                 name: "a batch search",
                 body: json!({"queries": [
-                    {"query": "title:x", "lexical_params": {"sort_by": {"field": "i"}}}
+                    {"query": "title:x", "lexical_params": {"sort_by": {
+                        "field": "g3", "order": "asc", "center": {"x": 1.0, "y": 2.0, "z": 3.0}
+                    }}}
                 ]}),
                 read: |b| json_to_proto_search_batch_request(b).map(drop),
                 names: &[],
                 not_read: &[],
-                objects: 4,
+                objects: 5,
             },
         ]
     }

@@ -535,6 +535,8 @@ laurus search <QUERY> [--limit <N>] [--offset <N>] [--highlight <FIELD>]...
               [--group-by <FIELD> [--group-size <N>]]
               [--track-total-hits <N|true|false>]
               [--spell-correction[=<JSON>]]
+              [--sort-by <FIELD> [--sort-center <LAT,LON|X,Y,Z>] [--sort-order <asc|desc>]]
+              [--distance <FIELD> --distance-center <LAT,LON|X,Y,Z>]
 ```
 
 クエリ文字列は、各フィールドに設定されたアナライザー自身で解析されます。例えば `schema.toml` で日本語（Lindera）アナライザーを設定したフィールドは、インデックス時と同じ方法でクエリ時にも解析されます。スキーマに宣言されていないフィールドを参照すると、そのフィールド名を含むエラーで拒否されます（typo の検出に役立ちます）。予約済みの `_id` フィールドはスキーマに現れませんが、常に検索可能です。
@@ -555,6 +557,11 @@ laurus search <QUERY> [--limit <N>] [--offset <N>] [--highlight <FIELD>]...
 | `--group-size <N>` | いいえ | `1` | 1 グループに残す結果の数。表示される結果を含む（最大 100）。`--group-by` が必要 |
 | `--track-total-hits <N\|true\|false>` | いいえ | `false` | 一致する文書を数え、その数を表示する（Issue #1472）。整数 `N` は `N` 件まで正確に数え、`true` はすべての一致を数え、`false` は数えない。[REPL](repl.md) では使用不可。[総ヒット数](#総ヒット数)を参照 |
 | `--spell-correction[=<JSON>]` | いいえ | （なし） | 検索で見つかった文書が少ないとき、クエリのスペルを修正する（Issue #1960）。値なしなら既定の設定、`=` に続けて HTTP ゲートウェイの `spell_correction` のオブジェクトを渡せる。[REPL](repl.md) では使用不可。[スペル修正](#スペル修正)を参照 |
+| `--sort-by <FIELD>` | いいえ | （なし） | lexical のクエリの結果を、スコアの代わりにこのフィールドで並べる（Issue #2143）。`Geo`・`Geo3d` のフィールドには `--sort-center` が必要。[REPL](repl.md) では使用不可。[並べ替え](#並べ替え)を参照 |
+| `--sort-center <LAT,LON\|X,Y,Z>` | いいえ | （なし） | フィールドの点とこの基準点との距離で並べ、距離を表示する。`Geo` フィールドには緯度と経度（度）、`Geo3d` フィールドには x・y・z（メートル）を渡す。`--sort-by` が必要 |
+| `--sort-order <asc\|desc>` | いいえ | `asc` | `--sort-by` の順。`--sort-center` があれば、`asc` は近い順。`--sort-by` が必要 |
+| `--distance <FIELD>` | いいえ | （なし） | 保存された `Geo`・`Geo3d` のフィールドの、`--distance-center` からの距離を各結果に表示する。どの種類のクエリでも使え、結果の順は変えない。`--distance-center` が必要。[REPL](repl.md) では使用不可 |
+| `--distance-center <LAT,LON\|X,Y,Z>` | いいえ | （なし） | `--distance` の基準点。書き方は `--sort-center` と同じ。`--distance` が必要 |
 
 再採点した結果のスコアは late interaction（MaxSim）のスコアです。[late interaction による再採点](../concepts/search/vector_search.md#late-interaction-による再採点rescore)を参照してください。例えば `body_colbert` に `candle_colbert` のエンベッダーがある場合:
 
@@ -765,6 +772,85 @@ laurus --format json search "body:rust" --limit 1 --track-total-hits 2
 ```text
 error: invalid value 'yes' for '--track-total-hits <N|true|false>': expected an integer from 0 to 18446744073709551615, true or false
 ```
+
+### 並べ替え
+
+`--sort-by` は、lexical のクエリの結果を、スコアの代わりに、`_id` か保存されたフィールドの値で並べます（Issue #2143）。順は `--sort-order` で指定します。
+
+```bash
+laurus search category:cafe --sort-by opened --sort-order desc
+```
+
+```text
+╭────────────┬────────┬─────────────────────────────────────────────────────────────╮
+│ ID         │ Score  │ Fields                                                      │
+├────────────┼────────┼─────────────────────────────────────────────────────────────┤
+│ ginza      │ 0.0100 │ category: cafe, location: (35.6717, 139.765), opened: 2023  │
+│ online     │ 0.0100 │ category: cafe, opened: 2021                                │
+│ ueno       │ 0.0100 │ category: cafe, location: (35.7141, 139.7774), opened: 2019 │
+│ marunouchi │ 0.0100 │ category: cafe, location: (35.682, 139.765), opened: 2015   │
+╰────────────┴────────┴─────────────────────────────────────────────────────────────╯
+```
+
+`--sort-center`（基準点）を付けると、`Geo`・`Geo3d` フィールドの点と基準点との距離で、近い順に並べ、`Distance` 列に距離を表示します。複数の点を持つドキュメントは、最も近い点で測ります。点のないドキュメントは、どちらの順でも最後になります。
+
+```bash
+laurus search category:cafe --sort-by location --sort-center 35.6812,139.7671
+```
+
+```text
+╭────────────┬────────┬──────────┬─────────────────────────────────────────────────────────────╮
+│ ID         │ Score  │ Distance │ Fields                                                      │
+├────────────┼────────┼──────────┼─────────────────────────────────────────────────────────────┤
+│ marunouchi │ 0.0100 │ 209.5 m  │ category: cafe, location: (35.682, 139.765), opened: 2015   │
+│ ginza      │ 0.0100 │ 1073.2 m │ category: cafe, location: (35.6717, 139.765), opened: 2023  │
+│ ueno       │ 0.0100 │ 3774.7 m │ category: cafe, location: (35.7141, 139.7774), opened: 2019 │
+│ online     │ 0.0100 │ -        │ category: cafe, opened: 2021                                │
+╰────────────┴────────┴──────────┴─────────────────────────────────────────────────────────────╯
+```
+
+JSON では、点を持つ結果に `"distance"`（メートル）が付きます。
+
+```bash
+laurus --format json search category:cafe --limit 1 --sort-by location --sort-center 35.6812,139.7671
+```
+
+```json
+{
+  "results": [
+    {
+      "distance": 209.49688969506573,
+      "fields": {
+        "category": "cafe",
+        "location": {
+          "lat": 35.682,
+          "lon": 139.765
+        },
+        "opened": 2015
+      },
+      "id": "marunouchi",
+      "score": 0.009999999776482582
+    }
+  ]
+}
+```
+
+`--distance` と `--distance-center` は、並べ替えずに距離を表示します。ベクトルやハイブリッドのクエリでも使えます。
+
+```bash
+laurus search category:cafe --distance location --distance-center 35.6812,139.7671
+```
+
+ベクトルやハイブリッドのクエリの結果はスコア順に並ぶので、`--sort-by` はエラーになります。無いフィールド、保存しないフィールド、ベクトルのフィールドと、`--sort-center` のない `Geo`・`Geo3d` のフィールドも同じです。
+
+```text
+Error: Failed to execute search
+
+Caused by:
+    Invalid argument: sort_by: field 'location' holds points, which have no order of their own; give a center to sort by their distance from it
+```
+
+規則と、`geo_nearest` を使うほうがよい場合は、[距離によるソート](../concepts/search/lexical_search.md#距離によるソート)を参照してください。
 
 ### スペル修正
 

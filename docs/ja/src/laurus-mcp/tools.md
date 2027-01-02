@@ -392,6 +392,8 @@ laurus 統一クエリ DSL を使用してドキュメントを検索します�
 | `group_by` | string | いいえ | 結果のフィールド値によるグループ化（JSON）。指定すると `limit` と `offset` はグループの数を数える（[グループ化の例](#グループ化の例)を参照） |
 | `track_total_hits` | integer または boolean | いいえ | 一致する文書を数え、その数を `total_hits` で返す。整数 `n` は `n` 件まで正確に数え、`true` はすべての一致を数え、`false`（既定）は数えない。JSON の文字列ではなく値で渡す（[総ヒット数の例](#総ヒット数の例)を参照） |
 | `spell_correction` | object | いいえ | 検索で見つかった文書が少ないときクエリのスペルを修正し、見つかったものを `spell_correction` で返す。JSON の文字列ではなくオブジェクトで渡し、`{}` は既定の設定（[スペル修正の例](#スペル修正の例)を参照） |
+| `sort_by` | object | いいえ | lexical のクエリの結果を、スコアの代わりに、フィールドの値か、`center` からの距離で並べる。JSON の文字列ではなくオブジェクトで渡す（[並べ替えの例](#並べ替えの例)を参照） |
+| `distance` | object | いいえ | 各結果の、`center` からの距離（メートル）を `distance` で返す。どの種類のクエリでも使え、結果の順は変えない。JSON の文字列ではなくオブジェクトで渡す（[並べ替えの例](#並べ替えの例)を参照） |
 | `allow_partial_results` | boolean | いいえ | server の時間の上限で切れた検索が、誤りの代わりに集めたものを返す（Issue #1980）。結果には `"partial": true` と、上限と段を名指す `partial_reason` が付き、求めた `total_hits` は、数えるのが止まったとき下限になる。こうした検索は server の `search_timeout_ms` の 90% で止まる。そのときまでに仕事が終わっていなければ（埋め込みを待つ間など）、呼び出しは 100% の上限で失敗する。途中までの仕事では誤った hit になる段（filter や語の展開など）は何も返さない。既定は `false` |
 
 ### クエリ DSL の例
@@ -566,9 +568,37 @@ HTTP ゲートウェイの[句の修正候補の例](../laurus-server/http_gatew
 spell_correction must be an object
 ```
 
+### 並べ替えの例
+
+`sort_by` は、lexical のクエリの結果を、スコアの代わりに指定した順に並べます（Issue #2143）。キーは HTTP ゲートウェイの [`lexical_params.sort_by`](../laurus-server/http_gateway.md#フィールドの値で並べる検索) と同じです。`track_total_hits` と同じく、文字列ではなく JSON の値（オブジェクト）で渡します。`_id` か保存されたフィールドの値で並べられます。新しいものから並べるには次のようにします。
+
+```json
+{"field": "opened", "order": "desc"}
+```
+
+`center`（基準点）を付けると、`Geo`・`Geo3d` フィールドの点と基準点との距離で並べます。近い順で、`order` が `desc` なら遠い順です。`center` は、`Geo` フィールドには `lat` と `lon`（度）、`Geo3d` フィールドには `x`・`y`・`z`（メートル）で書きます。
+
+```json
+{"field": "location", "center": {"lat": 35.6812, "lon": 139.7671}}
+```
+
+各結果に `"distance"`（メートル）が付きます。複数の点を持つドキュメントは、最も近い点で測ります。点のないドキュメントは、どちらの順でも最後になり、`"distance"` を持ちません。4 つのカフェに対して `category:cafe` を実行すると、次のようになります。
+
+```json
+{"results":[{"distance":209.49688969506573,"fields":{"category":"cafe","location":{"lat":35.682,"lon":139.765},"opened":2015},"id":"marunouchi","score":0.009999999776482582},{"distance":1073.2472049841074,"fields":{"category":"cafe","location":{"lat":35.6717,"lon":139.765},"opened":2023},"id":"ginza","score":0.009999999776482582},{"distance":3774.7006110803723,"fields":{"category":"cafe","location":{"lat":35.7141,"lon":139.7774},"opened":2019},"id":"ueno","score":0.009999999776482582},{"fields":{"category":"cafe","opened":2021},"id":"online","score":0.009999999776482582}]}
+```
+
+`distance` は、同じ `field` と `center` を取り、並べ替えずに距離を返します。ベクトルやハイブリッドのクエリでも使えます。両方を指定すると、結果は `distance` で求めた距離を持ちます。ベクトルやハイブリッドのクエリの結果はスコア順に並ぶので、`sort_by` を指定するとツールのエラーになります。無いフィールド、保存しないフィールド、ベクトルのフィールドと、`center` のない `Geo`・`Geo3d` フィールドも同じです。
+
+```text
+Search failed: code: 'Client specified an invalid argument', message: "Invalid argument: sort_by: field 'location' holds points, which have no order of their own; give a center to sort by their distance from it"
+```
+
+規則と、`geo_nearest` を使うほうがよい場合は、[距離によるソート](../concepts/search/lexical_search.md#距離によるソート)を参照してください。
+
 ### 結果
 
-`highlight` を要求し、少なくとも1つのフィールドが実際にハイライトされた場合、各結果に `"highlights"` オブジェクトが追加されます。`track_total_hits` で総数を求めた場合は、オブジェクトに `"total_hits"` が追加され、`spell_correction` でスペル修正を求めた場合は `"spell_correction"` が追加されます。部分の結果を求めた検索が server の時間の上限で切れた場合は、`"partial": true` と `"partial_reason"` が追加されます。
+`distance` か、`center` のある `sort_by` を指定すると、点を持つドキュメントの結果に `"distance"` が付きます。`highlight` を要求し、少なくとも1つのフィールドが実際にハイライトされた場合、各結果に `"highlights"` オブジェクトが追加されます。`track_total_hits` で総数を求めた場合は、オブジェクトに `"total_hits"` が追加され、`spell_correction` でスペル修正を求めた場合は `"spell_correction"` が追加されます。部分の結果を求めた検索が server の時間の上限で切れた場合は、`"partial": true` と `"partial_reason"` が追加されます。
 
 ```json
 {
@@ -594,7 +624,7 @@ spell_correction must be an object
 
 独立した複数の検索を 1 回のラウンドトリップで実行します。すべてのクエリは
 サーバー上で並列に実行され、`limit`・`offset`・`highlight`・`group_by`・
-`track_total_hits`・`spell_correction`・`allow_partial_results` はすべてのクエリに共通で適用されます。エージェントが 1 ターンで複数の
+`track_total_hits`・`spell_correction`・`sort_by`・`distance`・`allow_partial_results` はすべてのクエリに共通で適用されます。エージェントが 1 ターンで複数の
 サブクエリを発行する場合に有用です。
 
 ### パラメータ
@@ -608,6 +638,8 @@ spell_correction must be an object
 | `group_by` | 文字列 | いいえ | 各クエリの結果のフィールド値によるグループ化（JSON）。`search` の `group_by` と同じ形式で、バッチ内のすべてのクエリに同一に適用される |
 | `track_total_hits` | 整数または真偽値 | いいえ | 各クエリの一致する文書を数える。`search` の `track_total_hits` と同じ値で、バッチ内のすべてのクエリに同一に適用される |
 | `spell_correction` | オブジェクト | いいえ | 各クエリのスペルを修正する。`search` の `spell_correction` と同じオブジェクトで、バッチ内のすべてのクエリに同一に適用され、`batch` の各要素がそれぞれの `"spell_correction"` を持つ |
+| `sort_by` | オブジェクト | いいえ | 各クエリの結果を並べ替える。`search` の `sort_by` と同じオブジェクトで、バッチ内のすべてのクエリに同一に適用されるので、ベクトルやハイブリッドのクエリが 1 つでもあるとバッチ全体が失敗する |
+| `distance` | オブジェクト | いいえ | 各クエリの結果の、ある点からの距離を返す。`search` の `distance` と同じオブジェクトで、バッチ内のすべてのクエリに同一に適用される |
 | `allow_partial_results` | 真偽値 | いいえ | 各クエリが部分の結果を返す。`search` の `allow_partial_results` と同じ値で、バッチ内のすべてのクエリに同一に適用され、`batch` の各要素がそれぞれの `"partial"` の印を持つ |
 
 ### 結果

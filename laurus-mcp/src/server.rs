@@ -20,8 +20,8 @@ use tracing::info;
 
 use laurus_server::proto::laurus::v1::{
     AddDocumentRequest, AddDocumentsRequest, AddFieldRequest, CommitRequest, CreateIndexRequest,
-    DeleteDocumentsRequest, DeleteFieldRequest, DocumentEntry, FieldChangeKind,
-    GetDocumentsRequest, GetIndexRequest, GetSchemaRequest, PutDocumentRequest,
+    DeleteDocumentsRequest, DeleteFieldRequest, DistanceFrom, DocumentEntry, FieldChangeKind,
+    GetDocumentsRequest, GetIndexRequest, GetSchemaRequest, LexicalParams, PutDocumentRequest,
     PutDocumentsRequest, SearchBatchRequest, SearchRequest, SpellCorrectionParams,
     SuggestPhraseRequest, SuggestRequest, TrackTotalHits, UpdateFieldRequest,
     document_service_client::DocumentServiceClient, index_service_client::IndexServiceClient,
@@ -286,6 +286,35 @@ struct SearchParams {
     #[schemars(schema_with = "spell_correction_schema")]
     spell_correction: Option<Value>,
 
+    /// Sort the results by a field or by distance instead of by score, as
+    /// an object (Issue #2143): the HTTP gateway's `lexical_params.sort_by`,
+    /// not a JSON string. `field` is the field, and `order` is `asc` (the
+    /// default) or `desc`. With a `center`, a Geo or Geo3d field sorts by
+    /// its distance from that point, nearest first for `asc`, and each
+    /// result has its `distance` in meters; a document with several points
+    /// counts with its closest one, and one without a point comes last in
+    /// both orders. Only for a lexical query: a vector or hybrid one is
+    /// ordered by score, so sorting it is an error.
+    ///
+    /// Examples:
+    /// - `{"field": "year", "order": "desc"}`
+    /// - `{"field": "location", "center": {"lat": 35.68, "lon": 139.77}}`
+    #[serde(default)]
+    #[schemars(schema_with = "sort_by_schema")]
+    sort_by: Option<Value>,
+
+    /// Return with each result its `distance` in meters from a point, as an
+    /// object (Issue #2143): the HTTP gateway's `distance`, not a JSON
+    /// string. `field` is a stored Geo or Geo3d field and `center` the
+    /// point. It works with any kind of query and does not order the
+    /// results; a `sort_by` with a `center` orders them and returns the
+    /// distance without this. A document without a point has no `distance`.
+    ///
+    /// Example: `{"field": "location", "center": {"lat": 35.68, "lon": 139.77}}`
+    #[serde(default)]
+    #[schemars(schema_with = "distance_schema")]
+    distance: Option<Value>,
+
     /// Return the hits the search collected when the server's time limit
     /// cuts it, instead of an error (Issue #1980). The result then has
     /// `"partial": true` and a `partial_reason` naming the limit and the
@@ -349,6 +378,58 @@ fn spell_correction_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schem
             "language_model": language_model_schema_value(),
             "readings": switch,
         },
+        "additionalProperties": false,
+    })
+}
+
+/// The input schema of the point a distance is from (Issue #2143): the keys
+/// a 2D and a 3D point are written with. The gateway also takes the other
+/// [names](laurus_server::convert::sort::CENTER_KEYS) of a coordinate.
+fn center_schema_value() -> Value {
+    let number = |description: &str| json!({"type": "number", "description": description});
+    json!({
+        "type": "object",
+        "description": "lat and lon for a Geo field, or x, y and z for a Geo3d field",
+        "properties": {
+            "lat": number("Latitude in degrees, from -90 to 90"),
+            "lon": number("Longitude in degrees, from -180 to 180"),
+            "x": number("Earth-centered (ECEF) x in meters"),
+            "y": number("Earth-centered (ECEF) y in meters"),
+            "z": number("Earth-centered (ECEF) z in meters"),
+        },
+        "additionalProperties": false,
+    })
+}
+
+/// The input schema of the search tools' `sort_by` (Issue #2143): an object
+/// with the keys
+/// [`SORT_BY_KEYS`](laurus_server::convert::sort::SORT_BY_KEYS) that
+/// [`convert::json_to_sort_by`] reads, or `null`.
+fn sort_by_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "type": ["object", "null"],
+        "properties": {
+            "field": {"type": "string"},
+            "order": {"type": "string", "enum": ["asc", "desc"]},
+            "center": center_schema_value(),
+        },
+        "required": ["field"],
+        "additionalProperties": false,
+    })
+}
+
+/// The input schema of the search tools' `distance` (Issue #2143): an object
+/// with the keys
+/// [`DISTANCE_KEYS`](laurus_server::convert::sort::DISTANCE_KEYS) that
+/// [`convert::json_to_distance`] reads, or `null`.
+fn distance_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "type": ["object", "null"],
+        "properties": {
+            "field": {"type": "string"},
+            "center": center_schema_value(),
+        },
+        "required": ["field", "center"],
         "additionalProperties": false,
     })
 }
@@ -459,6 +540,20 @@ struct SearchBatchParams {
     #[serde(default)]
     #[schemars(schema_with = "spell_correction_schema")]
     spell_correction: Option<Value>,
+
+    /// Sort each query's results by a field or by distance — the same
+    /// object as the `search` tool's `sort_by` parameter (Issue #2143).
+    /// Applied identically to every query in the batch.
+    #[serde(default)]
+    #[schemars(schema_with = "sort_by_schema")]
+    sort_by: Option<Value>,
+
+    /// Return the distance of each query's results from a point — the same
+    /// object as the `search` tool's `distance` parameter (Issue #2143).
+    /// Applied identically to every query in the batch.
+    #[serde(default)]
+    #[schemars(schema_with = "distance_schema")]
+    distance: Option<Value>,
 
     /// Let each query return partial results — the same value as the
     /// `search` tool's `allow_partial_results` parameter (Issue #1980).
@@ -1389,7 +1484,7 @@ impl LaurusMcpServer {
 
     /// Search documents using the laurus unified query DSL.
     #[tool(
-        description = "Search documents using the laurus unified query DSL. Supports three modes: (1) Lexical search: term queries (title:hello), boolean operators in capitals (AND, OR, NOT; lowercase and/or/not are terms), phrase queries (\"exact phrase\"), fuzzy queries (roam~2), range queries (field:[from TO to]). (2) Vector search: field:\"text\" on a vector field of the schema for semantic similarity (content:\"cute kitten\", content:\"cute kitten\"^0.8). (3) Hybrid search: mix both in one query (title:hello content:\"cute kitten\"). Optionally rescores the top results with late interaction over a MultiVector field (rescore parameter; query text needs a candle_colbert embedder on the field), and groups the results by a field's value (group_by parameter, e.g. _id to return each chunked document once). Counts the matching documents when asked (track_total_hits parameter: an integer threshold, true for an exact count; none by default). Corrects the spelling of the query when it finds few documents (spell_correction parameter, an object; {} for the defaults): suggests a correction for each word from the index's terms and reports the corrected queries (collations) that find documents, best first (max_collation_tries and max_collations try and return more than one; break_words and combine_words also split a word into two terms and join two adjacent words into one; language_model, with a field of shingles, tries them in the order of an n-gram language model instead, so that the suggestion the next word fits comes first, and with its confidence only those that score above the query as written times it; readings, with a language_model, also suggests the terms that read as each word does, for a Japanese word typed with the wrong kanji for its reading), searching the first in place of the query only below replace_below. Returns what the search collected instead of an error when the server's time limit cuts it, if asked (allow_partial_results parameter; the search then stops at 90% of the limit, and a stage whose partial work would give wrong hits gives none; the call still fails at the full limit when its work is not done by then). Returns JSON with the array of results (id, score, fields, highlights when requested via the highlight parameter, group_key and inner_hits when grouped), total_hits ({value, relation: eq or gte}) when track_total_hits asked for it, spell_correction ({suggestions, collations: [{query, total_hits, corrections}], replaced}) when asked for, and partial (true) with partial_reason when the time limit cut a search that allowed partial results."
+        description = "Search documents using the laurus unified query DSL. Supports three modes: (1) Lexical search: term queries (title:hello), boolean operators in capitals (AND, OR, NOT; lowercase and/or/not are terms), phrase queries (\"exact phrase\"), fuzzy queries (roam~2), range queries (field:[from TO to]). (2) Vector search: field:\"text\" on a vector field of the schema for semantic similarity (content:\"cute kitten\", content:\"cute kitten\"^0.8). (3) Hybrid search: mix both in one query (title:hello content:\"cute kitten\"). Optionally rescores the top results with late interaction over a MultiVector field (rescore parameter; query text needs a candle_colbert embedder on the field), and groups the results by a field's value (group_by parameter, e.g. _id to return each chunked document once). Counts the matching documents when asked (track_total_hits parameter: an integer threshold, true for an exact count; none by default). Corrects the spelling of the query when it finds few documents (spell_correction parameter, an object; {} for the defaults): suggests a correction for each word from the index's terms and reports the corrected queries (collations) that find documents, best first (max_collation_tries and max_collations try and return more than one; break_words and combine_words also split a word into two terms and join two adjacent words into one; language_model, with a field of shingles, tries them in the order of an n-gram language model instead, so that the suggestion the next word fits comes first, and with its confidence only those that score above the query as written times it; readings, with a language_model, also suggests the terms that read as each word does, for a Japanese word typed with the wrong kanji for its reading), searching the first in place of the query only below replace_below. Sorts the results of a lexical query by a field or by the distance from a point (sort_by parameter, an object), and returns each result's distance from a point for any query (distance parameter, an object). Returns what the search collected instead of an error when the server's time limit cuts it, if asked (allow_partial_results parameter; the search then stops at 90% of the limit, and a stage whose partial work would give wrong hits gives none; the call still fails at the full limit when its work is not done by then). Returns JSON with the array of results (id, score, distance in meters when asked for or sorted by, fields, highlights when requested via the highlight parameter, group_key and inner_hits when grouped), total_hits ({value, relation: eq or gte}) when track_total_hits asked for it, spell_correction ({suggestions, collations: [{query, total_hits, corrections}], replaced}) when asked for, and partial (true) with partial_reason when the time limit cut a search that allowed partial results."
     )]
     async fn search(
         &self,
@@ -1421,7 +1516,7 @@ impl LaurusMcpServer {
     }
 
     #[tool(
-        description = "Execute multiple independent searches in a single round trip. Takes an array of query strings (each in the laurus unified query DSL, same syntax as the search tool) and runs them in parallel on the server. The same limit, offset, highlight, group_by, track_total_hits, spell_correction and allow_partial_results settings apply to every query. Returns JSON with a `batch` array; batch[i] holds the results (id, score, fields, highlights when requested, group_key and inner_hits when grouped) for queries[i], with its total_hits and spell_correction when asked for, and its partial mark when cut, in input order. Useful for agents issuing several sub-queries per turn."
+        description = "Execute multiple independent searches in a single round trip. Takes an array of query strings (each in the laurus unified query DSL, same syntax as the search tool) and runs them in parallel on the server. The same limit, offset, highlight, group_by, track_total_hits, spell_correction, sort_by, distance and allow_partial_results settings apply to every query. Returns JSON with a `batch` array; batch[i] holds the results (id, score, distance when asked for or sorted by, fields, highlights when requested, group_key and inner_hits when grouped) for queries[i], with its total_hits and spell_correction when asked for, and its partial mark when cut, in input order. Useful for agents issuing several sub-queries per turn."
     )]
     async fn search_batch(
         &self,
@@ -1624,6 +1719,9 @@ fn search_request(params: SearchParams) -> Result<SearchRequest, String> {
     let track_total_hits = track_total_hits_param(params.track_total_hits.as_ref())?;
     // Issue #1960.
     let spell_correction = spell_correction_param(params.spell_correction.as_ref())?;
+    // Issue #2143.
+    let lexical_params = sort_by_param(params.sort_by.as_ref())?;
+    let distance = distance_param(params.distance.as_ref())?;
     Ok(SearchRequest {
         query: params.query,
         limit: params.limit.unwrap_or(10),
@@ -1635,6 +1733,8 @@ fn search_request(params: SearchParams) -> Result<SearchRequest, String> {
         group_by,
         track_total_hits,
         spell_correction,
+        lexical_params,
+        distance,
         allow_partial_results: params.allow_partial_results.unwrap_or(false),
         ..Default::default()
     })
@@ -1659,10 +1759,35 @@ fn spell_correction_param(value: Option<&Value>) -> Result<Option<SpellCorrectio
         .transpose()
 }
 
+/// Read the search tools' optional `sort_by` parameter (Issue #2143) as the
+/// lexical parameters that carry it: `null` and an absent parameter sort by
+/// score. The error is the tool error message, which names the parameter.
+fn sort_by_param(value: Option<&Value>) -> Result<Option<LexicalParams>, String> {
+    let sort_by = value
+        .filter(|value| !value.is_null())
+        .map(convert::json_to_sort_by)
+        .transpose()?;
+    Ok(sort_by.map(|sort_by| LexicalParams {
+        sort_by: Some(sort_by),
+        ..Default::default()
+    }))
+}
+
+/// Read the search tools' optional `distance` parameter (Issue #2143):
+/// `null` and an absent parameter ask for none. The error is the tool error
+/// message, which names the parameter.
+fn distance_param(value: Option<&Value>) -> Result<Option<DistanceFrom>, String> {
+    value
+        .filter(|value| !value.is_null())
+        .map(convert::json_to_distance)
+        .transpose()
+}
+
 /// Build the `search_batch` tool's gRPC request from its parameters: one
 /// request per query, sharing the limit, offset, highlight (Issue #1134),
 /// grouping (Issue #1297), total hit count (Issue #1472), spell correction
-/// (Issue #1960) and partial results (Issue #1980).
+/// (Issue #1960), sort and distance (Issue #2143) and partial results
+/// (Issue #1980).
 ///
 /// # Errors
 ///
@@ -1680,6 +1805,8 @@ fn search_batch_request(params: SearchBatchParams) -> Result<SearchBatchRequest,
     )?;
     let track_total_hits = track_total_hits_param(params.track_total_hits.as_ref())?;
     let spell_correction = spell_correction_param(params.spell_correction.as_ref())?;
+    let lexical_params = sort_by_param(params.sort_by.as_ref())?;
+    let distance = distance_param(params.distance.as_ref())?;
     let limit = params.limit.unwrap_or(10);
     let offset = params.offset.unwrap_or(0);
     let allow_partial_results = params.allow_partial_results.unwrap_or(false);
@@ -1694,6 +1821,8 @@ fn search_batch_request(params: SearchBatchParams) -> Result<SearchBatchRequest,
             group_by: group_by.clone(),
             track_total_hits,
             spell_correction: spell_correction.clone(),
+            lexical_params: lexical_params.clone(),
+            distance: distance.clone(),
             allow_partial_results,
             ..Default::default()
         })
@@ -1765,7 +1894,10 @@ pub async fn run(endpoint: Option<&str>) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use laurus_server::proto::laurus::v1::{GroupByParams, track_total_hits};
+    use laurus_server::proto::laurus::v1::{
+        DistanceCenter, GeoPoint, GroupByParams, SortOrder, SortSpec, distance_center,
+        track_total_hits,
+    };
     use serde::de::DeserializeOwned;
 
     use super::*;
@@ -2050,6 +2182,8 @@ mod tests {
             group_by: group_by.map(str::to_string),
             track_total_hits: None,
             spell_correction: None,
+            sort_by: None,
+            distance: None,
             allow_partial_results: None,
         }
     }
@@ -2123,6 +2257,8 @@ mod tests {
             group_by: None,
             track_total_hits: None,
             spell_correction: None,
+            sort_by: None,
+            distance: None,
             allow_partial_results: None,
         })
         .map(|_| ())
@@ -2209,6 +2345,8 @@ mod tests {
                 group_by: None,
                 track_total_hits: None,
                 spell_correction: None,
+                sort_by: None,
+                distance: None,
                 allow_partial_results: None,
             }))
         };
@@ -2243,6 +2381,8 @@ mod tests {
             group_by: Some(r#"{"field": "_id"}"#.to_string()),
             track_total_hits: None,
             spell_correction: None,
+            sort_by: None,
+            distance: None,
             allow_partial_results: None,
         })
         .unwrap();
@@ -2295,6 +2435,8 @@ mod tests {
             group_by: None,
             track_total_hits: Some(json!(50)),
             spell_correction: None,
+            sort_by: None,
+            distance: None,
             allow_partial_results: None,
         })
         .unwrap();
@@ -2342,6 +2484,8 @@ mod tests {
             group_by: None,
             track_total_hits: None,
             spell_correction: None,
+            sort_by: None,
+            distance: None,
             allow_partial_results: Some(true),
         })
         .unwrap();
@@ -2538,6 +2682,8 @@ mod tests {
             group_by: None,
             track_total_hits: None,
             spell_correction: Some(json!({"num_sug": 2})),
+            sort_by: None,
+            distance: None,
             allow_partial_results: None,
         })
         .unwrap();
@@ -2657,6 +2803,149 @@ mod tests {
             .await
             .expect("the server task")
             .expect("the server");
+    }
+
+    fn by_distance() -> SortSpec {
+        SortSpec {
+            field: "location".to_string(),
+            order: SortOrder::Desc.into(),
+            center: tokyo().center,
+        }
+    }
+
+    fn tokyo() -> DistanceFrom {
+        DistanceFrom {
+            field: "location".to_string(),
+            center: Some(DistanceCenter {
+                point: Some(distance_center::Point::Geo(GeoPoint {
+                    latitude: 35.5,
+                    longitude: 139.5,
+                })),
+            }),
+        }
+    }
+
+    /// Issue #2143: the `search` tool's `sort_by` and `distance` reach the
+    /// gRPC request as the HTTP gateway reads them, each without the other;
+    /// `null` and an absent parameter ask for neither, and a malformed one is
+    /// a tool error naming it.
+    #[test]
+    fn search_request_carries_sort_by_and_distance() {
+        let request = |sort_by: Option<Value>, distance: Option<Value>| {
+            search_request(SearchParams {
+                sort_by,
+                distance,
+                ..search_params(None)
+            })
+            .map(|request| {
+                let sort_by = request.lexical_params.and_then(|params| params.sort_by);
+                (sort_by, request.distance)
+            })
+        };
+        let center = json!({"lat": 35.5, "lon": 139.5});
+        let sort = json!({"field": "location", "order": "desc", "center": center});
+        assert_eq!(request(Some(sort), None), Ok((Some(by_distance()), None)));
+        let distance = json!({"field": "location", "center": center});
+        assert_eq!(request(None, Some(distance)), Ok((None, Some(tokyo()))));
+        assert_eq!(
+            request(Some(json!({"field": "year"})), None),
+            Ok((
+                Some(SortSpec {
+                    field: "year".to_string(),
+                    ..Default::default()
+                }),
+                None
+            ))
+        );
+        assert_eq!(
+            request(Some(Value::Null), Some(Value::Null)),
+            Ok((None, None))
+        );
+        assert_eq!(request(None, None), Ok((None, None)));
+
+        let err = request(Some(json!("year")), None).unwrap_err();
+        assert_eq!(err, "sort_by must be an object");
+        let err = request(None, Some(json!({"field": "location"}))).unwrap_err();
+        assert_eq!(err, "distance: center must be an object");
+    }
+
+    /// Issue #2143: `search_batch` sorts every query, and asks each for the
+    /// distance.
+    #[test]
+    fn search_batch_request_sorts_every_query() {
+        let center = json!({"lat": 35.5, "lon": 139.5});
+        let request = search_batch_request(SearchBatchParams {
+            queries: vec!["title:rust".to_string(), "title:go".to_string()],
+            limit: None,
+            offset: None,
+            highlight: None,
+            group_by: None,
+            track_total_hits: None,
+            spell_correction: None,
+            sort_by: Some(json!({"field": "location", "order": "desc", "center": center})),
+            distance: Some(json!({"field": "location", "center": center})),
+            allow_partial_results: None,
+        })
+        .unwrap();
+        assert_eq!(request.queries.len(), 2);
+        for query in request.queries {
+            let sort_by = query.lexical_params.and_then(|params| params.sort_by);
+            assert_eq!(sort_by, Some(by_distance()));
+            assert_eq!(query.distance, Some(tokyo()));
+        }
+    }
+
+    /// Issue #2143: both search tools declare `sort_by` and `distance` as
+    /// closed objects with the gateway's keys, and the gateway reads every
+    /// key of the center they declare.
+    #[test]
+    fn the_search_tools_declare_sort_by_and_distance_as_objects() {
+        use laurus_server::convert::sort::{CENTER_KEYS, DISTANCE_KEYS, SORT_BY_KEYS};
+
+        let keys = |schema: &Value| -> Vec<String> {
+            let mut keys: Vec<String> = schema["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect();
+            keys.sort_unstable();
+            keys
+        };
+        let tools = LaurusMcpServer::tool_router().list_all();
+        for name in ["search", "search_batch"] {
+            let tool = tools
+                .iter()
+                .find(|tool| tool.name == name)
+                .unwrap_or_else(|| panic!("no {name} tool"));
+            for (key, expected, required) in [
+                ("sort_by", SORT_BY_KEYS, json!(["field"])),
+                ("distance", DISTANCE_KEYS, json!(["field", "center"])),
+            ] {
+                let schema = &tool.input_schema["properties"][key];
+                let mut expected = expected.to_vec();
+                expected.sort_unstable();
+                assert_eq!(keys(schema), expected, "{name}: {schema}");
+                assert_eq!(schema["type"], json!(["object", "null"]), "{name}");
+                assert_eq!(schema["required"], required, "{name}");
+                let center = &schema["properties"]["center"];
+                assert!(
+                    keys(center)
+                        .iter()
+                        .all(|k| CENTER_KEYS.contains(&k.as_str())),
+                    "{name}: {center}"
+                );
+                for closed in [schema, center] {
+                    assert_eq!(closed["additionalProperties"], json!(false), "{name}");
+                }
+                assert!(
+                    schema["description"]
+                        .as_str()
+                        .is_some_and(|d| d.contains("Issue #2143")),
+                    "{name}: {schema}"
+                );
+            }
+        }
     }
 
     /// The `suggest` tool's input schema.

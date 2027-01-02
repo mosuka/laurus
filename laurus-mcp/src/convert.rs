@@ -229,17 +229,21 @@ pub fn json_to_group_by_params(json_str: &str) -> anyhow::Result<v1::GroupByPara
 }
 
 /// Convert a proto [`v1::SearchResult`] to the JSON shape every MCP search
-/// tool returns: `{"id", "score", "fields", "highlights"?, "group_key"?,
-/// "inner_hits"?}`. `"highlights"` is present only when at least one field
-/// actually highlighted (Issue #1134); `"group_key"` only when set and
-/// `"inner_hits"` only when non-empty (Issue #1297), matching the HTTP
-/// gateway's `proto_search_result_to_json`.
+/// tool returns: `{"id", "score", "distance"?, "fields", "highlights"?,
+/// "group_key"?, "inner_hits"?}`. `"highlights"` is present only when at
+/// least one field actually highlighted (Issue #1134); `"group_key"` only
+/// when set and `"inner_hits"` only when non-empty (Issue #1297);
+/// `"distance"`, in meters, only when the hit has one (Issue #2143),
+/// matching the HTTP gateway's `proto_search_result_to_json`.
 pub fn search_result_to_json(result: &v1::SearchResult) -> Value {
     let mut obj = json!({
         "id": result.id,
         "score": result.score,
         "fields": result.document.as_ref().map(document_fields_to_json),
     });
+    if let Some(distance) = result.distance {
+        obj["distance"] = json!(distance);
+    }
     if !result.highlights.is_empty() {
         obj["highlights"] = Value::Object(
             result
@@ -317,6 +321,30 @@ pub fn search_response_to_json(response: &v1::SearchResponse) -> Value {
 /// take; the engine checks the settings.
 pub fn json_to_spell_correction(value: &Value) -> Result<v1::SpellCorrectionParams, String> {
     laurus_server::convert::spell_correction::params_from_json(value)
+}
+
+/// Read the `sort_by` parameter of the `search` and `search_batch` tools
+/// (Issue #2143): the same object as the HTTP gateway's
+/// `lexical_params.sort_by`, read by the same parser.
+///
+/// # Errors
+///
+/// Returns the gateway's message, which names the parameter and the key,
+/// for a value that is not an object or has a key or value it does not
+/// take; the engine checks the field and the range of the center.
+pub fn json_to_sort_by(value: &Value) -> Result<v1::SortSpec, String> {
+    laurus_server::convert::sort::sort_by_from_json(value)
+}
+
+/// Read the `distance` parameter of the `search` and `search_batch` tools
+/// (Issue #2143): the same object as the HTTP gateway's `distance`, read by
+/// the same parser.
+///
+/// # Errors
+///
+/// As [`json_to_sort_by`].
+pub fn json_to_distance(value: &Value) -> Result<v1::DistanceFrom, String> {
+    laurus_server::convert::sort::distance_from_json(value)
 }
 
 #[cfg(test)]
@@ -784,6 +812,24 @@ mod tests {
         });
         assert!(ungrouped.get("group_key").is_none(), "{ungrouped}");
         assert!(ungrouped.get("inner_hits").is_none(), "{ungrouped}");
+    }
+
+    /// Issue #2143: `"distance"` is there only when the hit has one, 0
+    /// included, and on a group's inner hits too.
+    #[test]
+    fn test_search_result_to_json_includes_the_distance_when_present() {
+        let hit = |distance| v1::SearchResult {
+            id: "a".to_string(),
+            distance,
+            ..Default::default()
+        };
+        let json = search_result_to_json(&v1::SearchResult {
+            inner_hits: vec![hit(Some(0.0)), hit(None)],
+            ..hit(Some(420.5))
+        });
+        assert_eq!(json["distance"], json!(420.5));
+        assert_eq!(json["inner_hits"][0]["distance"], json!(0.0));
+        assert!(json["inner_hits"][1].get("distance").is_none(), "{json}");
     }
 
     /// Issues #1455 and #1472: without a total, a search's JSON is

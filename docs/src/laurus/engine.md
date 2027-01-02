@@ -436,7 +436,7 @@ if let Some(total) = response.total_hits {
 | `min_score` | `f32` | 0.0 | Minimum score threshold; must be finite. A search rejects a negative boost, so lexical scores are never negative and a negative threshold is the same as `0.0` |
 | `timeout_ms` | `Option<u64>` | None | Time limit of the lexical search in milliseconds; past it the search fails with `DeadlineExceeded`, or, when it allows partial results, returns what it collected (see [Partial results](#partial-results)). It also bounds the walk over a field's terms that expands a multi-term query |
 | `parallel` | `bool` | false | Run segment search in parallel |
-| `sort_by` | `SortField` | `Score` | Sort order for lexical results: by `Score`, by a `Field`'s value or by `Distance` ([Sorting by Distance](../concepts/search/lexical_search.md#sorting-by-distance)). A search with a vector part is ordered by score, and fails with `InvalidArgument` for any other |
+| `sort_by` | `SortField` | `Score` | Sort order for lexical results: by `Score`, by a `Field`'s value or by `Distance` ([Sorting by Distance](../concepts/search/lexical_search.md#sorting-by-distance)). A field that is unknown, not stored, or of points or vectors fails with `InvalidArgument`. So does any but `Score` in a search with a vector part, which is ordered by score |
 | `highlight` | `Option<HighlightOptions>` | None | Fields and configuration for search-result highlighting; `None` leaves every hit's `SearchResult::highlights` empty. Set via `SearchRequestBuilder::highlight` / `.highlight_config`, see [Highlighting](./highlighting.md). Ignored by vector-only requests. |
 
 ## FusionAlgorithm

@@ -557,6 +557,8 @@ laurus search <QUERY> [--limit <N>] [--offset <N>] [--highlight <FIELD>]...
               [--group-by <FIELD> [--group-size <N>]]
               [--track-total-hits <N|true|false>]
               [--spell-correction[=<JSON>]]
+              [--sort-by <FIELD> [--sort-center <LAT,LON|X,Y,Z>] [--sort-order <asc|desc>]]
+              [--distance <FIELD> --distance-center <LAT,LON|X,Y,Z>]
 ```
 
 The query string is analyzed with each field's own configured analyzer —
@@ -582,6 +584,11 @@ field is always queryable even though it does not appear in the schema.
 | `--group-size <N>` | No | `1` | How many results each group keeps, the shown one included (at most 100). Needs `--group-by` |
 | `--track-total-hits <N\|true\|false>` | No | `false` | Count the matching documents and show the count (Issue #1472): an integer `N` counts exactly up to `N` matches, `true` every match, `false` none. Not available in the [REPL](repl.md); see [Total hits](#total-hits) |
 | `--spell-correction[=<JSON>]` | No | (none) | Correct the spelling of the query when the search finds few documents (Issue #1960): alone with the defaults, or with `=` and the HTTP gateway's `spell_correction` object. Not available in the [REPL](repl.md); see [Spell correction](#spell-correction) |
+| `--sort-by <FIELD>` | No | (none) | Sort the results of a lexical query by this field instead of by score (Issue #2143). A `Geo` or `Geo3d` field needs `--sort-center`. Not available in the [REPL](repl.md); see [Sorting](#sorting) |
+| `--sort-center <LAT,LON\|X,Y,Z>` | No | (none) | Sort by the distance of the field's points from this one, and show it: a latitude and a longitude in degrees for a `Geo` field, or x, y and z in meters for a `Geo3d` field. Needs `--sort-by` |
+| `--sort-order <asc\|desc>` | No | `asc` | The order of `--sort-by`; `asc` is the nearest first with `--sort-center`. Needs `--sort-by` |
+| `--distance <FIELD>` | No | (none) | Show with each result the distance of this stored `Geo` or `Geo3d` field from `--distance-center`, for any kind of query, without ordering the results by it. Needs `--distance-center`. Not available in the [REPL](repl.md) |
+| `--distance-center <LAT,LON\|X,Y,Z>` | No | (none) | The point `--distance` is measured from, written as for `--sort-center`. Needs `--distance` |
 
 A rescored result's score is its late-interaction (MaxSim) score; see
 [Late-Interaction Rescore](../concepts/search/vector_search.md#late-interaction-rescore).
@@ -817,6 +824,94 @@ for a vector, hybrid or grouped search is described in
 ```text
 error: invalid value 'yes' for '--track-total-hits <N|true|false>': expected an integer from 0 to 18446744073709551615, true or false
 ```
+
+### Sorting
+
+`--sort-by` sorts the results of a lexical query by the value of `_id` or a
+stored field instead of by score (Issue #2143), in the order of
+`--sort-order`:
+
+```bash
+laurus search category:cafe --sort-by opened --sort-order desc
+```
+
+```text
+╭────────────┬────────┬─────────────────────────────────────────────────────────────╮
+│ ID         │ Score  │ Fields                                                      │
+├────────────┼────────┼─────────────────────────────────────────────────────────────┤
+│ ginza      │ 0.0100 │ category: cafe, location: (35.6717, 139.765), opened: 2023  │
+│ online     │ 0.0100 │ category: cafe, opened: 2021                                │
+│ ueno       │ 0.0100 │ category: cafe, location: (35.7141, 139.7774), opened: 2019 │
+│ marunouchi │ 0.0100 │ category: cafe, location: (35.682, 139.765), opened: 2015   │
+╰────────────┴────────┴─────────────────────────────────────────────────────────────╯
+```
+
+With `--sort-center`, it sorts by the distance of a `Geo` or `Geo3d` field's
+points from that one, nearest first, and a `Distance` column shows it. A
+document with several points is as far as its closest one, and one without a
+point comes last in both orders:
+
+```bash
+laurus search category:cafe --sort-by location --sort-center 35.6812,139.7671
+```
+
+```text
+╭────────────┬────────┬──────────┬─────────────────────────────────────────────────────────────╮
+│ ID         │ Score  │ Distance │ Fields                                                      │
+├────────────┼────────┼──────────┼─────────────────────────────────────────────────────────────┤
+│ marunouchi │ 0.0100 │ 209.5 m  │ category: cafe, location: (35.682, 139.765), opened: 2015   │
+│ ginza      │ 0.0100 │ 1073.2 m │ category: cafe, location: (35.6717, 139.765), opened: 2023  │
+│ ueno       │ 0.0100 │ 3774.7 m │ category: cafe, location: (35.7141, 139.7774), opened: 2019 │
+│ online     │ 0.0100 │ -        │ category: cafe, opened: 2021                                │
+╰────────────┴────────┴──────────┴─────────────────────────────────────────────────────────────╯
+```
+
+In JSON, each result with a point has its `"distance"`, in meters:
+
+```bash
+laurus --format json search category:cafe --limit 1 --sort-by location --sort-center 35.6812,139.7671
+```
+
+```json
+{
+  "results": [
+    {
+      "distance": 209.49688969506573,
+      "fields": {
+        "category": "cafe",
+        "location": {
+          "lat": 35.682,
+          "lon": 139.765
+        },
+        "opened": 2015
+      },
+      "id": "marunouchi",
+      "score": 0.009999999776482582
+    }
+  ]
+}
+```
+
+`--distance` and `--distance-center` show the distances without sorting by
+them, for a vector or a hybrid query too:
+
+```bash
+laurus search category:cafe --distance location --distance-center 35.6812,139.7671
+```
+
+`--sort-by` does not work with a vector or a hybrid query, whose results are
+ordered by score, nor with a field that is unknown, not stored or of vectors,
+or a `Geo` or `Geo3d` field without `--sort-center`:
+
+```text
+Error: Failed to execute search
+
+Caused by:
+    Invalid argument: sort_by: field 'location' holds points, which have no order of their own; give a center to sort by their distance from it
+```
+
+See [Sorting by Distance](../concepts/search/lexical_search.md#sorting-by-distance)
+for the rules, and for when `geo_nearest` is the better choice.
 
 ### Spell correction
 

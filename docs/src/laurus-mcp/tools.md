@@ -420,6 +420,8 @@ Search documents using the laurus unified query DSL. Supports lexical search, ve
 | `group_by` | string | No | Group the results by a field's value, as JSON; `limit` and `offset` then count groups (see [Group by example](#group-by-example)) |
 | `track_total_hits` | integer or boolean | No | Count the matching documents and return the count as `total_hits`: an integer `n` counts exactly up to `n` matches, `true` every match, and `false` (the default) none. A value, not a JSON string (see [Total hits example](#total-hits-example)) |
 | `spell_correction` | object | No | Correct the spelling of the query when the search finds few documents, and return what was found as `spell_correction`. An object, not a JSON string; `{}` for the defaults (see [Spell correction example](#spell-correction-example)) |
+| `sort_by` | object | No | Sort the results of a lexical query by a field, or by the distance from a `center`, instead of by score. An object, not a JSON string (see [Sort by example](#sort-by-example)) |
+| `distance` | object | No | Return with each result its `distance` in meters from a `center`, for any kind of query, without ordering the results by it. An object, not a JSON string (see [Sort by example](#sort-by-example)) |
 | `allow_partial_results` | boolean | No | Return what the search collected when the server's time limit cuts it, instead of an error (Issue #1980): the result then has `"partial": true` and a `partial_reason` naming the limit and the stage, and its `total_hits`, if asked, is a lower bound when the cut stopped the count. Such a search stops at 90% of the server's `search_timeout_ms`; the call still fails at the full limit when its work is not done by then, such as while an embedding is awaited. A stage whose partial work would give wrong hits, such as a filter or a term expansion, gives none. Defaults to `false` |
 
 ### Query DSL examples
@@ -690,10 +692,56 @@ A value that is not an object, such as the string `"{}"`, is a tool error:
 spell_correction must be an object
 ```
 
+### Sort by example
+
+`sort_by` sorts the results of a lexical query instead of ranking them by
+score (Issue #2143), with the keys of the HTTP gateway's
+[`lexical_params.sort_by`](../laurus-server/http_gateway.md#search-sorted-by-a-field).
+Like `track_total_hits`, it is a JSON value, an object, not a string. By the
+value of `_id` or a stored field, the newest first:
+
+```json
+{"field": "opened", "order": "desc"}
+```
+
+With a `center`, it sorts by the distance of a `Geo` or `Geo3d` field's
+points from it, nearest first unless `order` is `desc`. `center` is `lat` and
+`lon` in degrees for a `Geo` field, or `x`, `y` and `z` in meters for a
+`Geo3d` one:
+
+```json
+{"field": "location", "center": {"lat": 35.6812, "lon": 139.7671}}
+```
+
+Each result then has its `"distance"`, in meters. A document with several
+points is as far as its closest one, and one without a point comes last in
+both orders and has no `"distance"`. With four cafes, the query
+`category:cafe` returns:
+
+```json
+{"results":[{"distance":209.49688969506573,"fields":{"category":"cafe","location":{"lat":35.682,"lon":139.765},"opened":2015},"id":"marunouchi","score":0.009999999776482582},{"distance":1073.2472049841074,"fields":{"category":"cafe","location":{"lat":35.6717,"lon":139.765},"opened":2023},"id":"ginza","score":0.009999999776482582},{"distance":3774.7006110803723,"fields":{"category":"cafe","location":{"lat":35.7141,"lon":139.7774},"opened":2019},"id":"ueno","score":0.009999999776482582},{"fields":{"category":"cafe","opened":2021},"id":"online","score":0.009999999776482582}]}
+```
+
+`distance` takes the same `field` and `center` and returns the distances
+without sorting by them, for a vector or a hybrid query too. With both, the
+results have the distance that `distance` asks for. `sort_by` does not work
+with a vector or a hybrid query, whose results are ordered by score: it is a
+tool error there, and so is one of a field that is unknown, not stored or of
+vectors, or of a `Geo` or `Geo3d` field without a `center`:
+
+```text
+Search failed: code: 'Client specified an invalid argument', message: "Invalid argument: sort_by: field 'location' holds points, which have no order of their own; give a center to sort by their distance from it"
+```
+
+See [Sorting by Distance](../concepts/search/lexical_search.md#sorting-by-distance)
+for the rules, and for when `geo_nearest` is the better choice.
+
 ### Result
 
-Each result gains a `"highlights"` object when `highlight` was requested
-and at least one field actually highlighted, and the object gains
+Each result gains a `"distance"` when `distance` or a `sort_by` with a
+`center` was given and the document has a point, and a `"highlights"` object
+when `highlight` was requested and at least one field actually highlighted,
+and the object gains
 `"total_hits"` when `track_total_hits` asked for it,
 `"spell_correction"` when `spell_correction` asked for one, and
 `"partial": true` with `"partial_reason"` when the server's time limit cut
@@ -723,7 +771,7 @@ a search that allowed partial results:
 
 Execute multiple independent searches in a single round trip. All queries
 run in parallel on the server; the same `limit`, `offset`, `highlight`,
-`group_by`, `track_total_hits`, `spell_correction` and
+`group_by`, `track_total_hits`, `spell_correction`, `sort_by`, `distance` and
 `allow_partial_results` apply to every query.
 Useful for agents
 issuing several sub-queries per turn.
@@ -739,6 +787,8 @@ issuing several sub-queries per turn.
 | `group_by` | string | No | Group each query's results by a field's value, as JSON — same format as `search`'s `group_by`, applied identically to every query |
 | `track_total_hits` | integer or boolean | No | Count each query's matching documents — same values as `search`'s `track_total_hits`, applied identically to every query |
 | `spell_correction` | object | No | Correct the spelling of each query — same object as `search`'s `spell_correction`, applied identically to every query; each entry of `batch` then has its own `"spell_correction"` |
+| `sort_by` | object | No | Sort each query's results — same object as `search`'s `sort_by`, applied identically to every query, so one vector or hybrid query fails the batch |
+| `distance` | object | No | Return the distance of each query's results from a point — same object as `search`'s `distance`, applied identically to every query |
 | `allow_partial_results` | boolean | No | Let each query return partial results — same value as `search`'s `allow_partial_results`, applied identically to every query; each entry of `batch` then has its own `"partial"` mark |
 
 ### Result

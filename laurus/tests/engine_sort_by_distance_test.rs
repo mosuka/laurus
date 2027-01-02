@@ -16,12 +16,12 @@ use laurus::storage::memory::MemoryStorage;
 use laurus::util::ecef::wgs84_to_ecef;
 use laurus::vector::Vector;
 use laurus::{
-    DataValue, DistanceCenter, DistanceFrom, Document, EmbedInput, EmbedInputType, Embedder,
-    Engine, FieldOption, FlatOption, FloatOption, FusionAlgorithm, Geo3dOption, GeoEcefPoint,
-    GeoOption, GeoPoint, GroupBy, HybridMode, LaurusError, LexicalSearchQuery, MultiVectorOption,
-    QueryVector, RescoreOptions, Schema, SearchQuery, SearchRequest, SearchRequestBuilder,
-    SearchResult, SortField, SortOrder, SpellCorrection, TextOption, TrackTotalHits,
-    UpdateFieldOptions, VectorSearchQuery,
+    BytesOption, DataValue, DistanceCenter, DistanceFrom, Document, EmbedInput, EmbedInputType,
+    Embedder, Engine, FieldOption, FlatOption, FloatOption, FusionAlgorithm, Geo3dOption,
+    GeoEcefPoint, GeoOption, GeoPoint, GroupBy, HybridMode, LaurusError, LexicalSearchQuery,
+    MultiVectorOption, QueryVector, RescoreOptions, Schema, SearchQuery, SearchRequest,
+    SearchRequestBuilder, SearchResult, SortField, SortOrder, SpellCorrection, TextOption,
+    TrackTotalHits, UpdateFieldOptions, VectorSearchQuery,
 };
 
 /// Deterministic pseudo-random numbers (xorshift64*), so that a failure
@@ -373,6 +373,9 @@ fn schema() -> Schema {
         .add_geo3d_field("pos", Geo3dOption::default())
         .add_geo_field("unstored", GeoOption::default().stored(false))
         .add_geo3d_field("unstored3d", Geo3dOption::default().stored(false))
+        .add_float_field("hidden", FloatOption::default().stored(false))
+        .add_float_field("no_values", FloatOption::default().doc_values(false))
+        .add_bytes_field("code", BytesOption::default())
         .add_flat_field("vec", FlatOption::new(2))
         .add_field(
             "tokens",
@@ -398,6 +401,9 @@ async fn cafes() -> Engine {
             .add_text("title", "cafe")
             .add_text("shop", shop)
             .add_float("price", price)
+            .add_float("hidden", price)
+            .add_float("no_values", price)
+            .add_bytes("code", vec![price as u8])
             .add_vector("vec", vec![turn.cos(), turn.sin()])
             .add_vector_array("tokens", vec![vec![turn.cos(), turn.sin()]]);
         match lon {
@@ -776,6 +782,65 @@ async fn a_distance_that_cannot_be_measured_is_an_error() {
                 .build();
             let want = ["rescore", "a field or a distance"];
             expect_invalid(&engine, request, &want, &mut wrong).await;
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A sort by a field that a search cannot sort by is an error before the
+/// search runs, whether the index has documents and whatever the limit: it
+/// used to leave the hits in the order of their document ids.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sort_by_a_field_without_values_to_sort_by_is_an_error() {
+    let invalid = [
+        ("prise", "unknown field 'prise'"),
+        ("", "unknown field ''"),
+        ("vec", "field 'vec' holds vectors"),
+        ("tokens", "field 'tokens' holds vectors"),
+        ("hidden", "field 'hidden' is not stored"),
+    ];
+    let by = |field: &str, order, limit| {
+        SearchRequestBuilder::new()
+            .query_dsl("title:cafe")
+            .limit(limit)
+            .sort_by(SortField::Field {
+                name: field.to_string(),
+                order,
+            })
+            .build()
+    };
+    let mut wrong = Vec::new();
+    for engine in [empty_engine().await, cafes().await] {
+        for limit in [0, 10] {
+            for (field, want) in invalid {
+                for order in [SortOrder::Asc, SortOrder::Desc] {
+                    let want = ["sort_by", want];
+                    expect_invalid(&engine, by(field, order, limit), &want, &mut wrong).await;
+                }
+            }
+        }
+    }
+
+    // The fields that hold values to sort by do sort.
+    let engine = cafes().await;
+    for (field, ascending) in [
+        ("price", ["b", "c", "a", "d"]),
+        ("no_values", ["b", "c", "a", "d"]),
+        ("code", ["b", "c", "a", "d"]),
+        ("_id", ["a", "b", "c", "d"]),
+    ] {
+        for order in [SortOrder::Asc, SortOrder::Desc] {
+            let mut want = ascending;
+            if order == SortOrder::Desc {
+                want.reverse();
+            }
+            match engine.search(by(field, order, 10)).await {
+                Ok(found) if ids(&found.results) == want => {}
+                other => wrong.push(format!(
+                    "{field}, {order:?}: {:?}",
+                    other.map(|r| hits(&r.results))
+                )),
+            }
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");

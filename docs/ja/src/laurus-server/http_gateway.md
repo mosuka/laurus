@@ -356,7 +356,67 @@ curl -X POST http://localhost:8080/v1/search \
   }'
 ```
 
-`field` は文字列でなければならず、空文字列はスコア順を意味します。`order` は `"asc"` か `"desc"` で、大文字小文字を区別せずに受け付けます。省略と `null` は `"asc"` を意味します。gRPC の `"SORT_ORDER_DESC"` などの名前ではありません。オブジェクトでない `sort_by`、文字列の `field` を持たない `sort_by`、ほかの `order` は `400 Bad Request` で拒否されます（Issue #1476、#1524）。この修正より古いサーバーは、`"DESC"` などほかの `order` を昇順として読み、文字列の `field` を持たない `sort_by` ではスコア順に並べていました。`sort_by` が効くのは `query` のあるリクエストだけです。
+`field` は文字列でなければならず、空文字列はスコア順を意味します。`order` は `"asc"` か `"desc"` で、大文字小文字を区別せずに受け付けます。省略と `null` は `"asc"` を意味します。gRPC の `"SORT_ORDER_DESC"` などの名前ではありません。オブジェクトでない `sort_by`、文字列の `field` を持たない `sort_by`、ほかの `order` は `400 Bad Request` で拒否されます（Issue #1476、#1524）。この修正より古いサーバーは、`"DESC"` などほかの `order` を昇順として読み、文字列の `field` を持たない `sort_by` ではスコア順に並べていました。
+
+並べられるのは、`_id` と、保存されたフィールドです。無いフィールド、保存しないフィールド、ベクトルのフィールドは `400 Bad Request` で拒否されます（Issue #2143）。古いサーバーは、書き込んだ順にヒットを返していました。
+
+```json
+{"error":{"code":400,"message":"Invalid argument: sort_by: unknown field 'yaer'"}}
+```
+
+`query` か `query_vectors` にベクトルの部分がある検索のヒットは、スコア順に並びます。そのため、`field` のある `sort_by` は拒否されます（Issue #2143）。古いサーバーは `sort_by` を無視し、スコア順に返していました。
+
+```json
+{"error":{"code":400,"message":"Invalid argument: sort_by: cannot be combined with a vector query, whose results are ordered by score"}}
+```
+
+#### 距離で並べる検索
+
+`sort_by` に `center`（基準点）を付けると、`Geo`・`Geo3d` フィールドの点と基準点との距離でヒットを並べます（Issue #2143）。近い順で、`order` が `"desc"` なら遠い順です。`center` は、ドキュメントの点と同じ形で書きます。`Geo` フィールドには `lat` と `lon`（度）、`Geo3d` フィールドには `x`・`y`・`z`（メートル）です。
+
+```bash
+curl -X POST http://localhost:8080/v1/search \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "query": "category:cafe",
+    "limit": 10,
+    "lexical_params": {
+      "sort_by": {"field": "location", "center": {"lat": 35.6812, "lon": 139.7671}}
+    }
+  }'
+```
+
+各ヒットに `"distance"`（メートル）が付きます。複数の点を持つドキュメントは、最も近い点で測ります。点のないドキュメント（この例の `online`）は、どちらの順でも最後になり、`"distance"` を持ちません。
+
+```json
+{"results":[{"distance":209.49688969506573,"fields":{"category":"cafe","location":{"latitude":35.682,"longitude":139.765},"opened":2015},"id":"marunouchi","score":0.009999999776482582},{"distance":1073.2472049841074,"fields":{"category":"cafe","location":{"latitude":35.6717,"longitude":139.765},"opened":2023},"id":"ginza","score":0.009999999776482582},{"distance":3774.7006110803723,"fields":{"category":"cafe","location":{"latitude":35.7141,"longitude":139.7774},"opened":2019},"id":"ueno","score":0.009999999776482582},{"fields":{"category":"cafe","opened":2021},"id":"online","score":0.009999999776482582}]}
+```
+
+並べ替えずに距離だけを受け取るには、`distance` を指定します。`field` と `center` は `sort_by` と同じです。ベクトル検索やハイブリッド検索も含めてどの検索でも使え、ヒットの順は指定しないときと変わりません。
+
+```bash
+curl -X POST http://localhost:8080/v1/search \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "query": "category:cafe",
+    "limit": 10,
+    "distance": {"field": "location", "center": {"lat": 35.6812, "lon": 139.7671}}
+  }'
+```
+
+両方を指定すると、ヒットは `distance` で求めた距離を持ちます。点でない `center` と、範囲の外の `center` は `400 Bad Request` で拒否されます。
+
+```json
+{"error":{"code":400,"message":"lexical_params: sort_by: center must be a latitude from -90 to 90 and a longitude from -180 to 180 (\"lat\", \"lon\"), or \"x\", \"y\" and \"z\", got {\"lat\":139.7671,\"lon\":35.6812}"}}
+```
+
+`Geo`・`Geo3d` フィールドの `sort_by` に `center` がないときも同じです。以前は、`Geo` フィールドを緯度の順に並べていました。
+
+```json
+{"error":{"code":400,"message":"Invalid argument: sort_by: field 'location' holds points, which have no order of their own; give a center to sort by their distance from it"}}
+```
+
+規則と、`geo_nearest` を使うほうがよい場合は、[距離によるソート](../concepts/search/lexical_search.md#距離によるソート)を参照してください。
 
 #### フィールドブースト付き検索
 
