@@ -85,6 +85,9 @@ pub enum SortField {
     #[default]
     Score,
     /// Sort by a document field value.
+    ///
+    /// A document without a value comes last, in both orders (Issue #2154).
+    /// Of equal values, the smaller document id comes first.
     Field {
         /// Field name to sort by: `_id`, or a stored field. Through
         /// `Engine::search`, a field that is unknown or not stored fails the

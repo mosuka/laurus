@@ -12,7 +12,8 @@ use crate::errors::{laurus_err, with_context};
 /// Order the results by the value of a field, or by the distance of its
 /// points from a center, instead of by score (`Laurus\SortBy`, Issue #2143).
 ///
-/// Without a `center`, `field` is `"_id"` or a stored field. With one, it is
+/// Without a `center`, `field` is `"_id"` or a stored field, and a document
+/// without a value comes last in both orders. With one, it is
 /// a stored Geo or Geo3d field: `getDistance()` of each result then returns
 /// its distance, a document with several points counts with the closest, and a
 /// document without a point comes last in both orders.

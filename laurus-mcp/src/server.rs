@@ -289,7 +289,8 @@ struct SearchParams {
     /// Sort the results by a field or by distance instead of by score, as
     /// an object (Issue #2143): the HTTP gateway's `lexical_params.sort_by`,
     /// not a JSON string. `field` is the field, and `order` is `asc` (the
-    /// default) or `desc`. With a `center`, a Geo or Geo3d field sorts by
+    /// default) or `desc`; a document without a value comes last in both
+    /// orders. With a `center`, a Geo or Geo3d field sorts by
     /// its distance from that point, nearest first for `asc`, and each
     /// result has its `distance` in meters; a document with several points
     /// counts with its closest one, and one without a point comes last in

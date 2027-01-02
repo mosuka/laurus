@@ -704,6 +704,8 @@ value of `_id` or a stored field, the newest first:
 {"field": "opened", "order": "desc"}
 ```
 
+A document without a value of the field comes last, in both orders.
+
 With a `center`, it sorts by the distance of a `Geo` or `Geo3d` field's
 points from it, nearest first unless `order` is `desc`. `center` is `lat` and
 `lon` in degrees for a `Geo` field, or `x`, `y` and `z` in meters for a

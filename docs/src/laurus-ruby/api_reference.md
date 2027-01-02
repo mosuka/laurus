@@ -984,6 +984,8 @@ Laurus::SortBy.new(field, order: "asc", center: nil)
 | `center -> Hash\|nil` | Return the point the distances are from. |
 | `inspect -> String` | Return a summary such as `SortBy(field='year', order='asc', center=nil)`. |
 
+A document without a value of the field comes last, in both orders.
+
 With a `center:`, each `SearchResult` has its `distance` in meters. A document with several points counts with the closest, and one without a point comes last in both orders, without a distance. A search with a vector query is ordered by score and cannot be sorted. See [Sorting by Distance](../concepts/search/lexical_search.md#sorting-by-distance) for how the distance is measured, and for when a [`GeoNearestQuery`](#geonearestquery) is the better choice.
 
 **Errors**: the constructor raises `ArgumentError` for another `order:` and for a `center:` that lacks a key or is out of range, and `TypeError` for a `center:` that is not a Hash or has a coordinate that is not a number. The field is checked by the engine when searching, before any search runs, which raises `ArgumentError` with a message containing `sort_by: ...` when it is unknown or not stored, holds points but no `center:` is given, or holds something else than the `center:` is for, and when the search has a vector query.

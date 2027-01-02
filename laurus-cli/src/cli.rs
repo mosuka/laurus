@@ -559,7 +559,8 @@ pub struct SearchCommand {
     pub spell_correction: Option<SpellCorrection>,
 
     /// Sort the results by this field's value instead of by score (Issue
-    /// #2143). A Geo or Geo3d field needs `--sort-center` and sorts by its
+    /// #2143); a result without a value comes last in both orders. A Geo or
+    /// Geo3d field needs `--sort-center` and sorts by its
     /// distance from that point, which each result then shows. Only for a
     /// lexical query: a vector or hybrid one is ordered by score, so
     /// sorting it is an error.

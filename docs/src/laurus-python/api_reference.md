@@ -1116,6 +1116,8 @@ class SortBy:
 | `order` | `str` | `"asc"` | `"asc"` (the nearest first with a `center`) or `"desc"`, in any case. Keyword-only. |
 | `center` | `dict \| None` | `None` | The point to sort by the distance from, as a document has it: `{"lat": ..., "lon": ...}` for a `Geo` field, `{"x": ..., "y": ..., "z": ...}` for a `Geo3d` one. Keyword-only. |
 
+A document without a value of the field comes last, in both orders.
+
 With a `center`, each `SearchResult` has its `distance` in meters. A document with several points counts with the closest, and one without a point comes last in both orders, without a distance. A search with a vector query is ordered by score and cannot be sorted. See [Sorting by Distance](../concepts/search/lexical_search.md#sorting-by-distance) for how the distance is measured, and for when a [`GeoNearestQuery`](#geonearestquery) is the better choice.
 
 **Errors**:

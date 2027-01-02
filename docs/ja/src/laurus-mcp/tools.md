@@ -576,6 +576,8 @@ spell_correction must be an object
 {"field": "opened", "order": "desc"}
 ```
 
+フィールドの値のないドキュメントは、どちらの順でも最後になります。
+
 `center`（基準点）を付けると、`Geo`・`Geo3d` フィールドの点と基準点との距離で並べます。近い順で、`order` が `desc` なら遠い順です。`center` は、`Geo` フィールドには `lat` と `lon`（度）、`Geo3d` フィールドには `x`・`y`・`z`（メートル）で書きます。
 
 ```json

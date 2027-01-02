@@ -822,7 +822,7 @@ Any other value is rejected with `INVALID_ARGUMENT` (Issue #1540); weights used 
 | Field | Type | Description |
 | :--- | :--- | :--- |
 | `field` | `string` | Field name to sort by: `_id`, or a stored field. Empty string, without a `center`, means sort by relevance score. A field that is unknown, not stored, or of vectors is rejected with `INVALID_ARGUMENT`; an older server returned the results in the order in which they were written (Issue #2143) |
-| `order` | `SortOrder` | `SORT_ORDER_ASC` (ascending, the nearest first with a `center`) or `SORT_ORDER_DESC` (descending). Any other value is rejected with `INVALID_ARGUMENT`, even with an empty `field`; an older server sorted ascending (Issue #1476) |
+| `order` | `SortOrder` | `SORT_ORDER_ASC` (ascending, the nearest first with a `center`) or `SORT_ORDER_DESC` (descending). A document without a value of the field, or without a point, comes last in both; an older server put one without a value first when descending (Issue #2154). Any other value is rejected with `INVALID_ARGUMENT`, even with an empty `field`; an older server sorted ascending (Issue #1476) |
 | `center` | `optional DistanceCenter` | Sort by the distance of a `Geo` or `Geo3d` field's points from this one, and return it in `SearchResult.distance` (Issue #2143). Required for such a field, as points have no order of their own. See [Sorting by Distance](../concepts/search/lexical_search.md#sorting-by-distance) for the rules |
 
 The results of a search with a vector part, in `query` or `query_vectors`,

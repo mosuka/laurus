@@ -456,7 +456,8 @@ message LexicalParams {
 message SortSpec {
   // Field name to sort by. Empty string means sort by score, without a
   // `center`. A Geo or a Geo3d field needs a `center`, as points have no
-  // order of their own.
+  // order of their own. A document without a value of the field comes last,
+  // in both orders (Issue #2154).
   string field = 1;
   SortOrder order = 2;
 

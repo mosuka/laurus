@@ -1048,6 +1048,8 @@ new \Laurus\SortBy(string $field, ?string $order = null, mixed $center = null)
 
 ### 結果とエラー
 
+フィールドの値の無い文書は、昇順でも降順でも最後になります。
+
 `$center` を渡すと、各 `SearchResult` の `getDistance()` が距離をメートルで返します。複数の点を持つ文書は、最も近い点で測ります。点の無い文書は、昇順でも降順でも最後になり、距離を持ちません。ベクトルのクエリを含む検索は、スコアの順に並ぶので、並べ替えられません。距離の測り方と、[`GeoNearestQuery`](#geonearestquery) のほうが向く場合は、[距離によるソート](../concepts/search/lexical_search.md#距離によるソート)を参照してください。
 
 - コンストラクタは、`$order` がほかの値の場合と、`$center` が範囲の外の場合に `\ValueError` を、`$center` がそれらのキーを持つ配列でないか座標が数でない場合に `\TypeError` を投げます。
