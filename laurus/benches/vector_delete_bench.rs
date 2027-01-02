@@ -98,7 +98,6 @@ fn make_config() -> VectorIndexConfig {
         default_fields: vec!["vec".to_string()],
         metadata: HashMap::new(),
         deletion_config: laurus::DeletionConfig::default(),
-        shard_id: 0,
         metadata_config: LexicalIndexConfig::default(),
     }
 }

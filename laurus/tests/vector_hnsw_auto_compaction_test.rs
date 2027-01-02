@@ -114,7 +114,6 @@ fn make_config(auto_compaction: bool) -> VectorIndexConfig {
             compaction_threshold: THRESHOLD,
             ..Default::default()
         },
-        shard_id: 0,
         metadata_config: LexicalIndexConfig::default(),
     }
 }

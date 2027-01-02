@@ -84,7 +84,6 @@ async fn setup_store(dimension: usize) -> laurus::vector::VectorStore {
         default_fields: vec!["img_vec".to_string(), "txt_vec".to_string()],
         metadata: std::collections::HashMap::new(),
         deletion_config: laurus::DeletionConfig::default(),
-        shard_id: 0,
         metadata_config: LexicalIndexConfig::default(),
     };
     let store = laurus::vector::VectorStore::new(storage, config).unwrap();

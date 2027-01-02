@@ -91,7 +91,6 @@ async fn setup_store(dimension: usize, fields: &[(&str, f32)]) -> VectorStore {
         default_fields: fields.iter().map(|(n, _)| n.to_string()).collect(),
         metadata: HashMap::new(),
         deletion_config: laurus::DeletionConfig::default(),
-        shard_id: 0,
         metadata_config: LexicalIndexConfig::default(),
     };
     VectorStore::new(storage, config).unwrap()
