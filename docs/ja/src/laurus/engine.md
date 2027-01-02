@@ -422,7 +422,7 @@ if let Some(total) = response.total_hits {
 | `min_score` | `f32` | 0.0 | 最小スコアしきい値。有限でなければならない。検索は負のブーストを拒否するので、lexical スコアは負にならず、負のしきい値は `0.0` と同じ |
 | `timeout_ms` | `Option<u64>` | None | lexical の検索の時間の上限（ミリ秒）。超えると `DeadlineExceeded` で失敗する。部分の結果を求めた検索は、集めたものを返す（[部分の結果](#部分の結果) を参照）。multi-term のクエリを展開する、field の語をたどる繰り返しにも効く |
 | `parallel` | `bool` | false | セグメント検索を並列実行するか |
-| `sort_by` | `SortField` | `Score` | Lexical結果のソート順。`Score`、フィールドの値（`Field`）、距離（`Distance`）のどれか（[距離によるソート](../concepts/search/lexical_search.md#距離によるソート)参照）。Vector の部分がある検索はスコアの順なので、`Score` 以外は `InvalidArgument` で失敗する |
+| `sort_by` | `SortField` | `Score` | Lexical結果のソート順。`Score`、フィールドの値（`Field`）、距離（`Distance`）のどれか（[距離によるソート](../concepts/search/lexical_search.md#距離によるソート)参照）。無いフィールド、保存しないフィールド、点やベクトルのフィールドは `InvalidArgument` で失敗する。Vector の部分がある検索はスコアの順なので、`Score` 以外は `InvalidArgument` で失敗する |
 | `highlight` | `Option<HighlightOptions>` | None | 検索結果ハイライトの対象フィールドと設定。`None` の場合、各ヒットの `SearchResult::highlights` は空のまま。`SearchRequestBuilder::highlight` / `.highlight_config` で設定する（[ハイライト](./highlighting.md)参照）。Vector-onlyのリクエストでは無視される |
 
 ## FusionAlgorithm

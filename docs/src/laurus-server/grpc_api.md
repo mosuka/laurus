@@ -773,6 +773,7 @@ distance and `smoothing` as an object, and shows a response.
 | `track_total_hits` | `TrackTotalHits` | No | Count the matching documents and return the count in `SearchResponse.total_hits` (Issue #1472). Unset counts nothing (see [TrackTotalHits](#tracktotalhits)) |
 | `spell_correction` | `SpellCorrectionParams` | No | Correct the spelling of `query` when the search finds few documents, and return what was found in `SearchResponse.spell_correction` (Issue #1960). Unset corrects nothing (see [SpellCorrectionParams](#spellcorrectionparams)) |
 | `allow_partial_results` | `bool` | No | Return what the search collected, marked `partial` in `SearchResponse`, when its time limit cuts it, instead of failing with `DEADLINE_EXCEEDED` (Issue #1980). `false` by default. Rejected by `SearchStream` (see [Partial Results](#partial-results)) |
+| `distance` | `DistanceFrom` | No | Return each result's distance from a point in `SearchResult.distance`, for any kind of search, without ordering the results by it (Issue #2143; see [DistanceFrom](#distancefrom)) |
 
 At least one of `query` or `query_vectors` must be provided.
 
@@ -814,14 +815,42 @@ Any other value is rejected with `INVALID_ARGUMENT` (Issue #1540); weights used 
 | `min_score` | `float` | Minimum lexical score. `0` (unset) means no threshold; lexical scores are never negative, so a negative value is the same. A non-finite value is rejected with `INVALID_ARGUMENT`, also on a request without a `query` (Issue #1540) |
 | `timeout_ms` | `optional uint64` | Time limit of the lexical search in milliseconds; past it the search fails with `DEADLINE_EXCEEDED`, or, with `allow_partial_results`, returns what it collected (see [Partial Results](#partial-results)). It also bounds the walk over a field's terms that expands a multi-term query. Unset or `0` means none |
 | `parallel` | `bool` | Enable parallel search |
-| `sort_by` | `SortSpec` | Sort by a field instead of score |
+| `sort_by` | `SortSpec` | Sort by a field or by distance instead of score |
 
 ### SortSpec
 
 | Field | Type | Description |
 | :--- | :--- | :--- |
-| `field` | `string` | Field name to sort by. Empty string means sort by relevance score |
-| `order` | `SortOrder` | `SORT_ORDER_ASC` (ascending) or `SORT_ORDER_DESC` (descending). Any other value is rejected with `INVALID_ARGUMENT`, even when `sort_by` has no effect (no `query`, or an empty `field`); an older server sorted ascending (Issue #1476) |
+| `field` | `string` | Field name to sort by: `_id`, or a stored field. Empty string, without a `center`, means sort by relevance score. A field that is unknown, not stored, or of vectors is rejected with `INVALID_ARGUMENT`; an older server returned the results in the order in which they were written (Issue #2143) |
+| `order` | `SortOrder` | `SORT_ORDER_ASC` (ascending, the nearest first with a `center`) or `SORT_ORDER_DESC` (descending). Any other value is rejected with `INVALID_ARGUMENT`, even with an empty `field`; an older server sorted ascending (Issue #1476) |
+| `center` | `optional DistanceCenter` | Sort by the distance of a `Geo` or `Geo3d` field's points from this one, and return it in `SearchResult.distance` (Issue #2143). Required for such a field, as points have no order of their own. See [Sorting by Distance](../concepts/search/lexical_search.md#sorting-by-distance) for the rules |
+
+The results of a search with a vector part, in `query` or `query_vectors`,
+are ordered by score, so any `sort_by` but one by score is rejected with
+`INVALID_ARGUMENT` there (Issue #2143). An older server ignored it and
+returned them by score.
+
+### DistanceFrom
+
+What the distance of each result is measured from (Issue #2143). It orders
+nothing: a `sort_by` with a `center` does, and returns the distance it sorts
+by when the request has no `distance`.
+
+| Field | Type | Description |
+| :--- | :--- | :--- |
+| `field` | `string` | A stored `Geo` or `Geo3d` field. A document with several points counts with its closest one |
+| `center` | `DistanceCenter` | The point the distances are from. Required |
+
+**DistanceCenter**, a `oneof point`:
+
+| Field | Type | Description |
+| :--- | :--- | :--- |
+| `geo` | `GeoPoint` | For a `Geo` field: `latitude` and `longitude` in degrees. The distance is along the ground |
+| `geo3d` | `Geo3dPoint` | For a `Geo3d` field: `x`, `y` and `z` in meters. The distance is in a straight line |
+
+A field that is not a stored field of points, a center of the other kind, one
+without a `point`, and one out of range or not finite are rejected with
+`INVALID_ARGUMENT`, in a `sort_by` too.
 
 ### VectorParams
 
@@ -1026,6 +1055,7 @@ A collation that found documents (Issue #1991).
 | `highlights` | `map<string, Highlights>` | Highlighted fragments per field named in `SearchRequest.highlight.fields`. A field with no highlight is absent from this map |
 | `group_key` | `Value` | With `group_by`: the value this result's group shares. Unset for an ungrouped search and for a result without a value |
 | `inner_hits` | `repeated SearchResult` | With `group_by`: the group's next best results, in ranking order. Each carries the same `group_key` and has no `inner_hits` of its own |
+| `distance` | `optional double` | The distance in meters of the document's closest point from the center of the request's `distance`, or else of its `sort_by` (Issue #2143). Unset when the request has neither, and for a document without a point |
 
 ### Example
 
@@ -1041,6 +1071,23 @@ A collation that found documents (Issue #1991).
   },
   "field_boosts": {
     "title": 2.0
+  }
+}
+```
+
+### Example: Sorting by Distance
+
+The cafes nearest to Tokyo Station first, each with its distance:
+
+```json
+{
+  "query": "category:cafe",
+  "limit": 10,
+  "lexical_params": {
+    "sort_by": {
+      "field": "location",
+      "center": {"geo": {"latitude": 35.6812, "longitude": 139.7671}}
+    }
   }
 }
 ```

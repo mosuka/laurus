@@ -132,7 +132,7 @@ cargo doc --open
 | `.lexical_min_score(f32)` | Lexical検索の最小スコアしきい値。有限でなければ、検索は `InvalidArgument` で失敗する |
 | `.lexical_timeout_ms(u64)` | Lexical検索のタイムアウト（ミリ秒） |
 | `.lexical_parallel(bool)` | Lexical検索の並列実行を有効化 |
-| `.sort_by(SortField)` | Lexical検索のソート順を設定。`SortField::Score`（既定）、`SortField::Field { name, order }`、`SortField::Distance { field, center, order }` のどれか（[距離によるソート](../concepts/search/lexical_search.md#距離によるソート)）。Vector の部分がある検索は、`Score` 以外だと `InvalidArgument` で失敗する |
+| `.sort_by(SortField)` | Lexical検索のソート順を設定。`SortField::Score`（既定）、`SortField::Field { name, order }`、`SortField::Distance { field, center, order }` のどれか（[距離によるソート](../concepts/search/lexical_search.md#距離によるソート)）。無いフィールド、保存しないフィールド、点やベクトルのフィールドは `InvalidArgument` で失敗する。Vector の部分がある検索は、`Score` 以外だと `InvalidArgument` で失敗する |
 | `.distance(field, center)` | 各 hit の距離をメートルで返す。`Geo` フィールドは `GeoPoint` から、`Geo3d` フィールドは `GeoEcefPoint` から測る。どの種類の検索でも使える |
 | `.highlight(fields)` | これらの保存済みテキストフィールドに対するハイライトを要求（[ハイライト](./highlighting.md)） |
 | `.highlight_config(HighlightConfig)` | ハイライトに使うタグ・フラグメント・`require_field_match` の設定を指定 |

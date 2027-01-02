@@ -10,8 +10,8 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 use laurus::spelling::Smoothing;
 use laurus::{
-    LaurusError, QueryCacheLimits, SpellCorrection, StringDistance, SuggestMode,
-    SuggestWordComparator, TrackTotalHits,
+    DistanceCenter, GeoEcefPoint, GeoPoint, LaurusError, QueryCacheLimits, SortOrder,
+    SpellCorrection, StringDistance, SuggestMode, SuggestWordComparator, TrackTotalHits,
 };
 
 use crate::output::OutputFormat;
@@ -557,6 +557,88 @@ pub struct SearchCommand {
         value_parser = parse_spell_correction
     )]
     pub spell_correction: Option<SpellCorrection>,
+
+    /// Sort the results by this field's value instead of by score (Issue
+    /// #2143). A Geo or Geo3d field needs `--sort-center` and sorts by its
+    /// distance from that point, which each result then shows. Only for a
+    /// lexical query: a vector or hybrid one is ordered by score, so
+    /// sorting it is an error.
+    #[arg(long, value_name = "FIELD")]
+    pub sort_by: Option<String>,
+
+    /// The point `--sort-by` measures the distance from: a latitude and a
+    /// longitude in degrees for a Geo field, e.g. `35.68,139.77`, or x, y
+    /// and z in meters for a Geo3d field. A document with several points
+    /// counts with its closest one, and one without a point comes last in
+    /// both orders.
+    #[arg(
+        long,
+        value_name = "LAT,LON|X,Y,Z",
+        requires = "sort_by",
+        allow_hyphen_values = true,
+        value_parser = parse_center
+    )]
+    pub sort_center: Option<DistanceCenter>,
+
+    /// The order of `--sort-by`: `asc` (the default; the nearest first with
+    /// `--sort-center`) or `desc`.
+    #[arg(
+        long,
+        value_name = "asc|desc",
+        requires = "sort_by",
+        value_parser = parse_sort_order
+    )]
+    pub sort_order: Option<SortOrder>,
+
+    /// Show with each result the distance in meters of this stored Geo or
+    /// Geo3d field from `--distance-center` (Issue #2143). It works with any
+    /// kind of query and does not order the results; `--sort-by` with
+    /// `--sort-center` orders them and shows the distance without this.
+    #[arg(long, value_name = "FIELD", requires = "distance_center")]
+    pub distance: Option<String>,
+
+    /// The point `--distance` is measured from, as `--sort-center`.
+    #[arg(
+        long,
+        value_name = "LAT,LON|X,Y,Z",
+        requires = "distance",
+        allow_hyphen_values = true,
+        value_parser = parse_center
+    )]
+    pub distance_center: Option<DistanceCenter>,
+}
+
+/// Parse `--sort-center` and `--distance-center` (Issue #2143): two numbers
+/// separated by a comma are a latitude and a longitude, three are x, y and
+/// z.
+///
+/// # Errors
+///
+/// Returns a message for clap when `value` is neither. The engine checks
+/// the range.
+fn parse_center(value: &str) -> Result<DistanceCenter, String> {
+    let numbers: Result<Vec<f64>, _> = value.split(',').map(|n| n.trim().parse()).collect();
+    match numbers.as_deref() {
+        Ok(&[lat, lon]) => Ok(DistanceCenter::Geo(GeoPoint { lat, lon })),
+        Ok(&[x, y, z]) => Ok(DistanceCenter::Geo3d(GeoEcefPoint { x, y, z })),
+        _ => Err("expected LAT,LON for a Geo field, or X,Y,Z for a Geo3d field".to_string()),
+    }
+}
+
+/// Parse `--sort-order` (Issue #2143) as the HTTP gateway reads `order`:
+/// `asc` or `desc`, in any ASCII case.
+///
+/// # Errors
+///
+/// Returns a message for clap for any other value.
+fn parse_sort_order(value: &str) -> Result<SortOrder, String> {
+    if value.eq_ignore_ascii_case("asc") {
+        Ok(SortOrder::Asc)
+    } else if value.eq_ignore_ascii_case("desc") {
+        Ok(SortOrder::Desc)
+    } else {
+        Err("expected asc or desc".to_string())
+    }
 }
 
 /// Parse `--spell-correction` (Issue #1960) as the HTTP gateway reads

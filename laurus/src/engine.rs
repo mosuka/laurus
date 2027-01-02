@@ -6288,7 +6288,8 @@ impl Engine {
     /// Returns [`LaurusError::InvalidArgument`](crate::error::LaurusError::InvalidArgument)
     /// if the lexical [`sort_by`](self::search::LexicalSearchOptions::sort_by)
     /// is not the score in a search with a vector part, or sorts by the value
-    /// of a `Geo` or a `Geo3d` field; or if it, or
+    /// of a field that is unknown, not stored, or of points or vectors; or if
+    /// it, or
     /// [`distance`](self::search::SearchRequest::distance), measures a field
     /// that is not a stored `Geo` or `Geo3d` field, or from a center that is
     /// not of the field's kind or not a valid point (Issue #2143). This is

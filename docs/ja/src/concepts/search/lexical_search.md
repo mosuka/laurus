@@ -757,7 +757,7 @@ Lexical 検索の動作パラメータは `SearchRequestBuilder` のメソッド
 | `min_score` | 0.0 | 最小スコア閾値。有限でなければならない。検索は負のブーストを拒否するので、スコアは負にならず、負の閾値は `0.0` と同じ |
 | `timeout_ms` | None | 検索の時間予算（ミリ秒、下記の注記を参照） |
 | `parallel` | false | セグメント間の並列検索を有効にする |
-| `sort_by` | `Score` | 関連性スコア、フィールド（`asc` / `desc`）、または[距離](#距離によるソート)でソート。Vector の部分がある検索で使えるのは `Score` だけで、ほかは `InvalidArgument` で失敗する |
+| `sort_by` | `Score` | 関連性スコア、`_id` か保存されたフィールドの値（`asc` / `desc`）、または[距離](#距離によるソート)でソート。無いフィールド、保存しないフィールド、点やベクトルのフィールドは `InvalidArgument` で失敗する。Vector の部分がある検索で使えるのは `Score` だけで、ほかは `InvalidArgument` で失敗する |
 | `highlight` | None | 各ヒットの `SearchResult::highlights` に含めるフィールドと設定（[ハイライト](../../laurus/highlighting.md)参照） |
 
 フィールドソート検索（`sort_by: Field { .. }` と `Distance { .. }`）は常に全候補ドキュメントを走査します。

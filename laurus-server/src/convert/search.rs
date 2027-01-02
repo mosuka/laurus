@@ -13,8 +13,7 @@ use laurus::vector::Vector;
 use laurus::vector::store::request::FieldSelector;
 use laurus::{
     FusionAlgorithm, GroupBy, HighlightConfig, QueryVector, RescoreOptions, SearchRequestBuilder,
-    SearchResult, SortField, SortOrder, TotalHits, TotalHitsRelation, TrackTotalHits,
-    VectorScoreMode, VectorSearchQuery,
+    SearchResult, TotalHits, TotalHitsRelation, TrackTotalHits, VectorScoreMode, VectorSearchQuery,
 };
 
 use crate::convert::document;
@@ -36,39 +35,27 @@ pub const DEFAULT_WEIGHTED_SUM_WEIGHT: f32 = 0.5;
 /// ([`SearchQuery::Dsl`](laurus::SearchQuery::Dsl)): the engine parses its
 /// lexical and vector clauses. `query_vectors` are added to its vector part
 /// (Issue #1366). `lexical_params` and `field_boosts` set the lexical options
-/// of a request that has a `query`; `field_boosts` and
-/// `lexical_params.min_score` are passed without one too, so that the engine
-/// rejects an out-of-range value (Issue #1540).
+/// of a request that has a `query`; `field_boosts`, `lexical_params.min_score`
+/// and `lexical_params.sort_by` are passed without one too, so that the engine
+/// rejects an out-of-range value (Issue #1540), and a sort in a vector search
+/// (Issue #2143).
 #[allow(clippy::result_large_err)]
 pub fn from_proto(proto: &v1::SearchRequest) -> Result<laurus::SearchRequest, tonic::Status> {
     let mut builder = SearchRequestBuilder::new();
 
-    // An unknown order is rejected even where `sort_by` has no effect (no
-    // `query`, or an empty `field`), instead of sorting ascending (Issue
-    // #1476).
-    let sort_order = proto
-        .lexical_params
-        .as_ref()
-        .and_then(|p| p.sort_by.as_ref())
-        .map(|spec| match v1::SortOrder::try_from(spec.order) {
-            Ok(v1::SortOrder::Asc) => Ok(SortOrder::Asc),
-            Ok(v1::SortOrder::Desc) => Ok(SortOrder::Desc),
-            Err(_) => Err(tonic::Status::invalid_argument(format!(
-                "lexical_params: unknown sort_by.order {}",
-                spec.order
-            ))),
-        })
-        .transpose()?;
-
     // The boosts and the lexical min_score are passed even without a
     // `query`, where they have no effect, so that the engine rejects an
-    // out-of-range value there too (Issue #1540), as an unknown sort order
-    // is rejected above. A vector-only search never reads them.
+    // out-of-range value there too (Issue #1540). A vector-only search never
+    // reads them. It rejects a sort, which used to be dropped here (Issue
+    // #2143).
     for (field, boost) in &proto.field_boosts {
         builder = builder.add_field_boost(field.clone(), *boost);
     }
     if let Some(p) = &proto.lexical_params {
         builder = builder.lexical_min_score(p.min_score);
+        if let Some(sort_by) = &p.sort_by {
+            builder = builder.sort_by(super::sort::sort_by_from_proto(sort_by)?);
+        }
     }
 
     if !proto.query.is_empty() {
@@ -82,15 +69,6 @@ pub fn from_proto(proto: &v1::SearchRequest) -> Result<laurus::SearchRequest, to
             }
             if p.parallel {
                 builder = builder.lexical_parallel(true);
-            }
-            if let Some(spec) = &p.sort_by
-                && let Some(order) = sort_order
-                && !spec.field.is_empty()
-            {
-                builder = builder.sort_by(SortField::Field {
-                    name: spec.field.clone(),
-                    order,
-                });
             }
         }
     }
@@ -180,6 +158,13 @@ pub fn from_proto(proto: &v1::SearchRequest) -> Result<laurus::SearchRequest, to
 
     // Partial results at the time limit (Issue #1980).
     builder = builder.allow_partial_results(proto.allow_partial_results);
+
+    // The distance of each hit (Issue #2143). The engine validates the field
+    // and the range of the center.
+    if let Some(distance) = &proto.distance {
+        let distance = super::sort::distance_from_proto(distance)?;
+        builder = builder.distance(distance.field, distance.center);
+    }
 
     Ok(builder.build())
 }
@@ -827,6 +812,7 @@ pub fn result_to_proto(result: &SearchResult) -> v1::SearchResult {
             .collect::<HashMap<_, _>>(),
         group_key: result.group_key.as_ref().map(document::data_value_to_proto),
         inner_hits: result.inner_hits.iter().map(result_to_proto).collect(),
+        distance: result.distance,
     }
 }
 
@@ -1339,8 +1325,8 @@ mod tests {
     }
 
     /// Issue #1476: an unknown `SortOrder` is `INVALID_ARGUMENT` instead of
-    /// an ascending sort, even where `sort_by` has no effect (no `query`, or
-    /// an empty `field`), and ASC and DESC sort as asked.
+    /// an ascending sort, even without a `query` or with an empty `field`,
+    /// and ASC and DESC sort as asked.
     #[test]
     fn from_proto_rejects_an_unknown_sort_order() {
         let request = |query: &str, field: &str, order: i32| v1::SearchRequest {
@@ -1350,6 +1336,7 @@ mod tests {
                 sort_by: Some(v1::SortSpec {
                     field: field.to_string(),
                     order,
+                    center: None,
                 }),
                 ..Default::default()
             }),
@@ -1371,18 +1358,89 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
 
         for (order, expected) in [
-            (v1::SortOrder::Asc, SortOrder::Asc),
-            (v1::SortOrder::Desc, SortOrder::Desc),
+            (v1::SortOrder::Asc, laurus::SortOrder::Asc),
+            (v1::SortOrder::Desc, laurus::SortOrder::Desc),
         ] {
             let sorted = from_proto(&request("title:rust", "year", order as i32)).unwrap();
             assert_eq!(
                 sorted.lexical_options.sort_by,
-                SortField::Field {
+                laurus::SortField::Field {
                     name: "year".to_string(),
                     order: expected
                 }
             );
         }
+    }
+
+    /// Issue #2143: `sort_by` and `distance` reach the engine with a `query`
+    /// and without one, where `sort_by` used to be dropped.
+    #[test]
+    fn from_proto_passes_the_sort_and_the_distance() {
+        let center = v1::DistanceCenter {
+            point: Some(v1::distance_center::Point::Geo(v1::GeoPoint {
+                latitude: 35.5,
+                longitude: 139.5,
+            })),
+        };
+        let expected = laurus::DistanceCenter::Geo(laurus::GeoPoint::new(35.5, 139.5));
+        for query in ["title:rust", ""] {
+            let request = from_proto(&v1::SearchRequest {
+                query: query.to_string(),
+                query_vectors: vec![query_vector(&[])],
+                lexical_params: Some(v1::LexicalParams {
+                    sort_by: Some(v1::SortSpec {
+                        field: "near".to_string(),
+                        order: v1::SortOrder::Desc as i32,
+                        center: Some(center),
+                    }),
+                    ..Default::default()
+                }),
+                distance: Some(v1::DistanceFrom {
+                    field: "far".to_string(),
+                    center: Some(center),
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+            assert_eq!(
+                request.lexical_options.sort_by,
+                laurus::SortField::Distance {
+                    field: "near".to_string(),
+                    center: expected,
+                    order: laurus::SortOrder::Desc,
+                },
+                "{query:?}"
+            );
+            assert_eq!(
+                request.distance,
+                Some(laurus::DistanceFrom::new("far", expected)),
+                "{query:?}"
+            );
+        }
+        let neither = from_proto(&base_request(None)).unwrap();
+        assert_eq!(neither.lexical_options.sort_by, laurus::SortField::Score);
+        assert_eq!(neither.distance, None);
+    }
+
+    /// Issue #2143: a hit's distance, and that of its group's inner hits.
+    #[test]
+    fn result_to_proto_carries_the_distance() {
+        let hit = |distance| SearchResult {
+            id: "a".to_string(),
+            score: 1.0,
+            document: None,
+            highlights: HashMap::new(),
+            group_key: None,
+            inner_hits: Vec::new(),
+            distance,
+        };
+        let proto = result_to_proto(&SearchResult {
+            inner_hits: vec![hit(Some(0.0)), hit(None)],
+            ..hit(Some(420.5))
+        });
+        assert_eq!(proto.distance, Some(420.5));
+        assert_eq!(proto.inner_hits[0].distance, Some(0.0));
+        assert_eq!(proto.inner_hits[1].distance, None);
     }
 
     /// proto3 cannot tell an unset `float` from `0.0`: `overfetch == 0`

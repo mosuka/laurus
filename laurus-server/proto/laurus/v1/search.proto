@@ -133,6 +133,37 @@ message SearchRequest {
   // (Issue #1960): see SpellCorrectionParams. Unset corrects nothing, and
   // the response has no `spell_correction`.
   optional SpellCorrectionParams spell_correction = 14;
+
+  // Return with each hit its distance from a point, in
+  // `SearchResult.distance` (Issue #2143), for any kind of search. It does
+  // not order the hits: `lexical_params.sort_by` with a `center` does, and
+  // returns the distance it sorts by when this is unset.
+  optional DistanceFrom distance = 15;
+}
+
+// What the distance of each hit is measured from (Issue #2143). Both fields
+// are required, and the engine checks them: a field that is not a stored Geo
+// or Geo3d field, a center of the other kind, and one out of range are
+// INVALID_ARGUMENT.
+message DistanceFrom {
+  // The Geo or Geo3d field whose points are measured. A document with
+  // several counts with its closest one.
+  string field = 1;
+
+  // The point the distances are from, of the field's kind.
+  DistanceCenter center = 2;
+}
+
+// The point a distance is measured from (Issue #2143). One without a `point`
+// is INVALID_ARGUMENT.
+message DistanceCenter {
+  oneof point {
+    // For a Geo field: the distance is along the ground.
+    GeoPoint geo = 1;
+
+    // For a Geo3d field: the distance is in a straight line.
+    Geo3dPoint geo3d = 2;
+  }
 }
 
 // How a search corrects the spelling of its query (Issue #1960), the
@@ -415,13 +446,25 @@ message LexicalParams {
   float min_score = 1;
   optional uint64 timeout_ms = 2;
   bool parallel = 3;
+  // Sort the matches by a field or by distance instead of by score. A
+  // search with a vector part, in `query` or `query_vectors`, is ordered by
+  // score, so any other sort is rejected with INVALID_ARGUMENT there (Issue
+  // #2143).
   optional SortSpec sort_by = 4;
 }
 
 message SortSpec {
-  // Field name to sort by. Empty string means sort by score.
+  // Field name to sort by. Empty string means sort by score, without a
+  // `center`. A Geo or a Geo3d field needs a `center`, as points have no
+  // order of their own.
   string field = 1;
   SortOrder order = 2;
+
+  // Sort by the distance of the field's points from this one (Issue #2143),
+  // nearest first for SORT_ORDER_ASC, and return it in
+  // `SearchResult.distance`. A document with several points counts with its
+  // closest one, and one without a point comes last, in both orders.
+  optional DistanceCenter center = 3;
 }
 
 enum SortOrder {
@@ -582,6 +625,12 @@ message SearchResult {
   // order, at most `group_size - 1`. Each carries the same `group_key` and
   // has no inner hits of its own. Empty for an ungrouped search.
   repeated SearchResult inner_hits = 6;
+
+  // The distance of the document's closest point, in meters (Issue #2143),
+  // from the center of the request's `distance`, or else of a `sort_by` by
+  // distance. Unset when the request has neither, and for a document
+  // without a point.
+  optional double distance = 7;
 }
 
 // A request for spelling suggestions (Issue #1945). The settings have the

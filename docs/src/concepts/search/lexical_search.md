@@ -783,7 +783,7 @@ Lexical search behavior is controlled via `LexicalSearchOptions` on the `SearchR
 | `min_score` | 0.0 | Minimum score threshold; must be finite. A search rejects a negative boost, so scores are never negative and a negative threshold is the same as `0.0` |
 | `timeout_ms` | None | Search time budget in milliseconds (see note below) |
 | `parallel` | false | Enable parallel search across segments |
-| `sort_by` | `Score` | Sort by relevance score, by a field (`asc` / `desc`), or [by distance](#sorting-by-distance). A search with a vector part takes only `Score`: any other fails with `InvalidArgument` |
+| `sort_by` | `Score` | Sort by relevance score, by the value of `_id` or a stored field (`asc` / `desc`), or [by distance](#sorting-by-distance). The search fails with `InvalidArgument` for a field that is unknown, not stored, or of points or vectors, and for any but `Score` when it has a vector part |
 | `highlight` | None | Fields (and configuration) to highlight in each hit's `SearchResult::highlights`; see [Highlighting](../../laurus/highlighting.md) |
 
 Field-sorted searches (`sort_by: Field { .. }`, and `Distance { .. }`)

@@ -132,7 +132,7 @@ A collection of named field values.
 | `.lexical_min_score(f32)` | Set minimum score threshold for lexical search. The search fails with `InvalidArgument` if it is not finite |
 | `.lexical_timeout_ms(u64)` | Set lexical search timeout in milliseconds |
 | `.lexical_parallel(bool)` | Enable parallel lexical search |
-| `.sort_by(SortField)` | Set sort order for lexical search results: `SortField::Score` (default), `SortField::Field { name, order }` or `SortField::Distance { field, center, order }` ([Sorting by Distance](../concepts/search/lexical_search.md#sorting-by-distance)). The search fails with `InvalidArgument` for any but `Score` when it has a vector part |
+| `.sort_by(SortField)` | Set sort order for lexical search results: `SortField::Score` (default), `SortField::Field { name, order }` or `SortField::Distance { field, center, order }` ([Sorting by Distance](../concepts/search/lexical_search.md#sorting-by-distance)). The search fails with `InvalidArgument` for a field that is unknown, not stored, or of points or vectors, and for any but `Score` when it has a vector part |
 | `.distance(field, center)` | Return each hit's distance, in meters, of a `Geo` field from a `GeoPoint`, or of a `Geo3d` field from a `GeoEcefPoint`, in any kind of search |
 | `.highlight(fields)` | Request highlights on these stored text fields ([Highlighting](./highlighting.md)) |
 | `.highlight_config(HighlightConfig)` | Set the tag/fragment/`require_field_match` settings used for highlighting |

@@ -178,9 +178,9 @@ pub struct LexicalSearchOptions {
     ///
     /// [`Engine::search`](super::Engine::search) rejects a sort with
     /// `InvalidArgument` in a search with a vector part, vector only or
-    /// hybrid, whose results are ordered by score; and a sort by the value
-    /// of a `Geo` or a `Geo3d` field, whose points are sorted by
-    /// [`SortField::Distance`].
+    /// hybrid, whose results are ordered by score; and a sort by a field
+    /// that is unknown or whose values cannot be sorted by (see
+    /// [`SortField::Field`] and [`SortField::Distance`]).
     pub sort_by: SortField,
 
     /// Search-result highlighting. `None` (the default) leaves

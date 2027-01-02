@@ -5,7 +5,7 @@
 //! against the schema, and decides whether a hit has the distance it was
 //! ranked by, or one measured from another point.
 
-use crate::engine::schema::{FieldOption, Schema};
+use crate::engine::schema::{FieldOption, RESERVED_ID_FIELD, Schema};
 use crate::engine::search::DistanceFrom;
 use crate::error::{LaurusError, Result};
 use crate::lexical::search::searcher::{DistanceCenter, SortField};
@@ -29,7 +29,9 @@ use crate::lexical::search::searcher::{DistanceCenter, SortField};
 /// Returns [`LaurusError::InvalidArgument`] when a distance names a field that
 /// is not a stored `Geo` or `Geo3d` field, or a center that is not of the
 /// field's kind or not a valid point; and when `sort_by` sorts by the value of
-/// a `Geo` or a `Geo3d` field, as points have no order of their own.
+/// a field that is unknown, not stored, or of points or vectors, which have no
+/// order of their own. Such a sort used to leave the hits in the order of
+/// their document ids, or `Geo` points in that of their latitudes.
 pub(super) fn validate(
     schema: &Schema,
     sort_by: &SortField,
@@ -38,15 +40,7 @@ pub(super) fn validate(
     let sorted = match sort_by {
         SortField::Score => None,
         SortField::Field { name, .. } => {
-            if let Some(FieldOption::Geo(_) | FieldOption::Geo3d(_)) = schema.fields.get(name) {
-                return Err(invalid(
-                    "sort_by",
-                    format!(
-                        "field '{name}' holds points, which have no order of their own; give a \
-                         center to sort by their distance from it"
-                    ),
-                ));
-            }
+            check_values(schema, name).map_err(|reason| invalid("sort_by", reason))?;
             None
         }
         SortField::Distance { field, center, .. } => {
@@ -78,6 +72,36 @@ pub(super) fn reject_beside_vectors(sort_by: &SortField) -> Result<()> {
                 .to_string(),
         )),
     }
+}
+
+/// Check that the values of `field` can be sorted by, or say why not.
+fn check_values(schema: &Schema, field: &str) -> std::result::Result<(), String> {
+    // No schema declares it, and every document has it.
+    if field == RESERVED_ID_FIELD {
+        return Ok(());
+    }
+    let Some(option) = schema.fields.get(field) else {
+        return Err(format!("unknown field '{field}'"));
+    };
+    if let FieldOption::Geo(_) | FieldOption::Geo3d(_) = option {
+        return Err(format!(
+            "field '{field}' holds points, which have no order of their own; give a center to \
+             sort by their distance from it"
+        ));
+    }
+    // A vector field has no lexical option.
+    let Some(option) = option.to_lexical() else {
+        return Err(format!(
+            "field '{field}' holds vectors, which have no order of their own"
+        ));
+    };
+    // The DocValues of a field that is not stored are not written either.
+    if !option.stored() {
+        return Err(format!(
+            "field '{field}' is not stored, so its values cannot be read to sort by them"
+        ));
+    }
+    Ok(())
 }
 
 /// Check that the points of `field` can be measured from `center`, or say why

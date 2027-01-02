@@ -135,6 +135,11 @@ fn search_results_table(results: &[SearchResult]) -> String {
     let grouped = results
         .iter()
         .any(|r| r.group_key.is_some() || !r.inner_hits.is_empty());
+    let has_distances = results.iter().any(|r| {
+        std::iter::once(r)
+            .chain(&r.inner_hits)
+            .any(|hit| hit.distance.is_some())
+    });
     let mut rows = Vec::new();
     for result in results {
         rows.push(search_result_row(result, false));
@@ -158,12 +163,17 @@ fn search_results_table(results: &[SearchResult]) -> String {
     if !grouped {
         table.with(Remove::column(ByColumnName::new("Group")));
     }
+    // And for one without a distance (Issue #2143).
+    if !has_distances {
+        table.with(Remove::column(ByColumnName::new("Distance")));
+    }
     table.to_string()
 }
 
 /// One table row of [`search_results_table`]: a result, or one of a group's
 /// inner hits (`inner`), whose ID is indented under its group's result and
-/// whose `Group` cell stays empty (Issue #1297).
+/// whose `Group` cell stays empty (Issue #1297). Each has its own distance
+/// (Issue #2143), `-` without a point.
 fn search_result_row(result: &SearchResult, inner: bool) -> SearchResultRow {
     let fields = result
         .document
@@ -177,6 +187,10 @@ fn search_result_row(result: &SearchResult, inner: bool) -> SearchResultRow {
             result.id.clone()
         },
         score: format!("{:.4}", result.score),
+        distance: match result.distance {
+            Some(distance) => format!("{distance:.1} m"),
+            None => "-".to_string(),
+        },
         group: match (&result.group_key, inner) {
             (_, true) => String::new(),
             (Some(key), false) => format_data_value(key),
@@ -188,12 +202,13 @@ fn search_result_row(result: &SearchResult, inner: bool) -> SearchResultRow {
 }
 
 /// Convert search results to the JSON [`search_response_to_json`] puts
-/// under `"results"`: `{"id", "score", "fields"?, "highlights"?,
-/// "group_key"?, "inner_hits"?}` per result. `"highlights"` is present only when at least one field
-/// actually highlighted (Issue #1134); `"group_key"` only when set and
-/// `"inner_hits"` only when non-empty, each inner hit in the same shape
-/// (Issue #1297). This matches the HTTP gateway's and laurus-mcp's
-/// `SearchResult` -> JSON conversions.
+/// under `"results"`: `{"id", "score", "distance"?, "fields"?,
+/// "highlights"?, "group_key"?, "inner_hits"?}` per result. `"highlights"`
+/// is present only when at least one field actually highlighted (Issue
+/// #1134); `"group_key"` only when set and `"inner_hits"` only when
+/// non-empty, each inner hit in the same shape (Issue #1297); `"distance"`,
+/// in meters, only when the hit has one (Issue #2143). This matches the HTTP
+/// gateway's and laurus-mcp's `SearchResult` -> JSON conversions.
 fn search_results_to_json(results: &[SearchResult]) -> Vec<serde_json::Value> {
     results
         .iter()
@@ -202,6 +217,9 @@ fn search_results_to_json(results: &[SearchResult]) -> Vec<serde_json::Value> {
                 "id": r.id,
                 "score": r.score,
             });
+            if let Some(distance) = r.distance {
+                obj["distance"] = json!(distance);
+            }
             if let Some(ref doc) = r.document {
                 obj["fields"] = fields_to_json(&doc.fields);
             }
@@ -473,6 +491,8 @@ struct SearchResultRow {
     id: String,
     #[tabled(rename = "Score")]
     score: String,
+    #[tabled(rename = "Distance")]
+    distance: String,
     #[tabled(rename = "Group")]
     group: String,
     #[tabled(rename = "Fields")]
@@ -866,6 +886,36 @@ mod tests {
         // Smoke: both formats print a grouped search without panicking.
         print_search_response(&response(vec![grouped_result()]), OutputFormat::Table);
         print_search_response(&response(vec![grouped_result()]), OutputFormat::Json);
+    }
+
+    /// Issue #2143: a hit's distance is in the JSON, in meters, only when it
+    /// has one, 0 included, and in the table as a column that is there only
+    /// when a hit has one, an inner hit's included.
+    #[test]
+    fn a_distance_is_shown_only_when_a_hit_has_one() {
+        let hit = |id: &str, distance| SearchResult {
+            distance,
+            ..result_with_highlights(id, HashMap::new())
+        };
+        let near = SearchResult {
+            inner_hits: vec![hit("b", Some(0.0))],
+            ..hit("a", None)
+        };
+        let results = [near.clone(), hit("c", Some(420.54))];
+
+        let json = search_results_to_json(&results);
+        assert!(json[0].get("distance").is_none(), "{}", json[0]);
+        assert_eq!(json[0]["inner_hits"][0]["distance"], json!(0.0));
+        assert_eq!(json[1]["distance"], json!(420.54));
+
+        let cells = |row: SearchResultRow| row.distance;
+        assert_eq!(cells(search_result_row(&near, false)), "-");
+        assert_eq!(cells(search_result_row(&near.inner_hits[0], true)), "0.0 m");
+        assert_eq!(cells(search_result_row(&results[1], false)), "420.5 m");
+        for (results, expected) in [(&results[..1], true), (&[hit("d", None)], false)] {
+            let table = search_results_table(results);
+            assert_eq!(table.contains("Distance"), expected, "{table}");
+        }
     }
 
     /// A response with `results` and no total.

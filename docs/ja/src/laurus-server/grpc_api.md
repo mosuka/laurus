@@ -700,6 +700,7 @@ rpc SuggestPhrase(SuggestPhraseRequest) returns (SuggestPhraseResponse);
 | `track_total_hits` | `TrackTotalHits` | いいえ | 一致する文書を数え、その数を `SearchResponse.total_hits` で返す（Issue #1472）。未指定なら数えない（[TrackTotalHits](#tracktotalhits) を参照） |
 | `spell_correction` | `SpellCorrectionParams` | いいえ | 検索で見つかった文書が少ないとき `query` のスペルを修正し、見つかったものを `SearchResponse.spell_correction` で返す（Issue #1960）。未指定なら修正しない（[SpellCorrectionParams](#spellcorrectionparams) を参照） |
 | `allow_partial_results` | `bool` | いいえ | 時間の上限で切れた検索が、`DEADLINE_EXCEEDED` で失敗せずに、集めたものを `SearchResponse` の `partial` の印付きで返す（Issue #1980）。既定は `false`。`SearchStream` は断る（[部分の結果](#部分の結果) を参照） |
+| `distance` | `DistanceFrom` | いいえ | 各結果の、ある点からの距離を `SearchResult.distance` で返す。どの種類の検索でも使え、結果の順は変えない（Issue #2143。[DistanceFrom](#distancefrom) を参照） |
 
 `query` または `query_vectors` のいずれか 1 つ以上を指定する必要があります。
 
@@ -741,14 +742,35 @@ Issue #1551 より前は、この 3 つのフィールドが proto3 の素のス
 | `min_score` | `float` | lexical スコアの下限。`0`（未設定）は閾値なし。lexical スコアは負にならないので、負の値も同じ。非有限値は、`query` のない要求でも `INVALID_ARGUMENT` で拒否される（Issue #1540） |
 | `timeout_ms` | `optional uint64` | lexical の検索の時間の上限（ミリ秒）。超えると `DEADLINE_EXCEEDED` で失敗する。`allow_partial_results` を指定した検索は、集めたものを返す（[部分の結果](#部分の結果) を参照）。multi-term のクエリを展開する、field の語をたどる繰り返しにも効く。未設定または `0` は上限無し |
 | `parallel` | `bool` | 並列検索を有効化 |
-| `sort_by` | `SortSpec` | スコアの代わりにフィールドでソート |
+| `sort_by` | `SortSpec` | スコアの代わりに、フィールドまたは距離でソート |
 
 ### SortSpec
 
 | フィールド | 型 | 説明 |
 | :--- | :--- | :--- |
-| `field` | `string` | ソート対象のフィールド名。空文字列はスコアでソートすることを意味する |
-| `order` | `SortOrder` | `SORT_ORDER_ASC`（昇順）または `SORT_ORDER_DESC`（降順）。ほかの値は、`sort_by` が効かないとき（`query` がない、または `field` が空）も `INVALID_ARGUMENT` で拒否されます。古いサーバーは昇順に並べていました（Issue #1476） |
+| `field` | `string` | ソート対象のフィールド名。`_id` か、保存されたフィールドを指定する。`center` のない空文字列はスコアでソートすることを意味する。無いフィールド、保存しないフィールド、ベクトルのフィールドは `INVALID_ARGUMENT` で拒否される。古いサーバーは、書き込んだ順に結果を返していた（Issue #2143） |
+| `order` | `SortOrder` | `SORT_ORDER_ASC`（昇順。`center` があれば近い順）または `SORT_ORDER_DESC`（降順）。ほかの値は、`field` が空のときも `INVALID_ARGUMENT` で拒否されます。古いサーバーは昇順に並べていました（Issue #1476） |
+| `center` | `optional DistanceCenter` | `Geo`・`Geo3d` フィールドの点と、この基準点との距離でソートし、距離を `SearchResult.distance` で返す（Issue #2143）。点には大小の順がないので、これらのフィールドでは必須。規則は[距離によるソート](../concepts/search/lexical_search.md#距離によるソート)を参照 |
+
+`query` か `query_vectors` にベクトルの部分がある検索の結果は、スコア順に並びます。そのため、スコア順以外の `sort_by` は `INVALID_ARGUMENT` で拒否されます（Issue #2143）。古いサーバーは `sort_by` を無視し、スコア順に返していました。
+
+### DistanceFrom
+
+各結果の距離を、どこから測るかを表します（Issue #2143）。結果の順は変えません。距離の順に並べるのは `center` のある `sort_by` で、リクエストに `distance` がなければ、並べ替えに使った距離を返します。
+
+| フィールド | 型 | 説明 |
+| :--- | :--- | :--- |
+| `field` | `string` | 保存された `Geo` または `Geo3d` のフィールド。複数の点を持つドキュメントは、最も近い点で測る |
+| `center` | `DistanceCenter` | 距離の基準点。必須 |
+
+**DistanceCenter**（`oneof point`）:
+
+| フィールド | 型 | 説明 |
+| :--- | :--- | :--- |
+| `geo` | `GeoPoint` | `Geo` フィールド用。`latitude` と `longitude`（度）。距離は地表に沿って測る |
+| `geo3d` | `Geo3dPoint` | `Geo3d` フィールド用。`x`・`y`・`z`（メートル）。距離は直線で測る |
+
+点を保存していないフィールド、フィールドと種類の違う基準点、`point` のない基準点、範囲の外か有限でない座標は、`sort_by` でも `INVALID_ARGUMENT` で拒否されます。
 
 ### VectorParams
 
@@ -908,6 +930,7 @@ Issue #1551 より前は、この 3 つのフィールドが proto3 の素のス
 | `highlights` | `map<string, Highlights>` | `SearchRequest.highlight.fields` で指定したフィールドごとのハイライト済みフラグメント。ハイライトがないフィールドはこのマップに現れない |
 | `group_key` | `Value` | `group_by` を指定したとき、この結果のグループが共有する値。グループ化しない検索と、値のない結果では未設定 |
 | `inner_hits` | `repeated SearchResult` | `group_by` を指定したとき、グループの 2 番目以降の結果（順位の順）。各結果は同じ `group_key` を持ち、自身の `inner_hits` は持たない |
+| `distance` | `optional double` | リクエストの `distance` の基準点（なければ `sort_by` の基準点）から、ドキュメントの最も近い点までの距離（メートル、Issue #2143）。リクエストにどちらもないときと、点のないドキュメントでは未設定 |
 
 ### 例
 
@@ -923,6 +946,23 @@ Issue #1551 より前は、この 3 つのフィールドが proto3 の素のス
   },
   "field_boosts": {
     "title": 2.0
+  }
+}
+```
+
+### 例: 距離によるソート
+
+東京駅に近いカフェから順に、距離を付けて返します。
+
+```json
+{
+  "query": "category:cafe",
+  "limit": 10,
+  "lexical_params": {
+    "sort_by": {
+      "field": "location",
+      "center": {"geo": {"latitude": 35.6812, "longitude": 139.7671}}
+    }
   }
 }
 ```
