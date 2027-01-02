@@ -7,7 +7,7 @@ use roaring::RoaringTreemap;
 use serde::{Deserialize, Serialize};
 
 use crate::data::{GeoEcefPoint, GeoPoint};
-use crate::error::Result;
+use crate::error::{LaurusError, Result};
 use crate::lexical::core::field::FieldValue;
 use crate::lexical::query::{LexicalSearchResults, Query};
 use crate::lexical::reader::LexicalIndexReader;
@@ -22,6 +22,36 @@ pub enum SortOrder {
     Asc,
     /// Descending order (highest to lowest).
     Desc,
+}
+
+impl SortOrder {
+    /// The order's name in a request of a front end: `asc` or `desc`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SortOrder::Asc => "asc",
+            SortOrder::Desc => "desc",
+        }
+    }
+}
+
+impl std::str::FromStr for SortOrder {
+    type Err = LaurusError;
+
+    /// Reads an order's name ([`SortOrder::as_str`]), ignoring ASCII case.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LaurusError::InvalidArgument`] for any other text.
+    fn from_str(name: &str) -> Result<Self> {
+        [SortOrder::Asc, SortOrder::Desc]
+            .into_iter()
+            .find(|order| name.eq_ignore_ascii_case(order.as_str()))
+            .ok_or_else(|| {
+                LaurusError::invalid_argument(format!(
+                    "unknown sort order \"{name}\", expected \"asc\" or \"desc\""
+                ))
+            })
+    }
 }
 
 /// The point that distances are measured from (Issue #2143), of the kind of
@@ -586,5 +616,28 @@ pub trait LexicalSearcher: Send + Sync + std::fmt::Debug {
     /// The reader, or `None`.
     fn index_reader(&self) -> Option<Arc<dyn LexicalIndexReader>> {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An order is read by its name, in any case, and by nothing else (Issue
+    /// #2143).
+    #[test]
+    fn a_sort_order_is_read_by_its_name() {
+        for order in [SortOrder::Asc, SortOrder::Desc] {
+            assert_eq!(order.as_str().parse::<SortOrder>().unwrap(), order);
+            let shouted = order.as_str().to_uppercase();
+            assert_eq!(shouted.parse::<SortOrder>().unwrap(), order);
+        }
+        for name in ["", "down", "descending", " asc"] {
+            let error = name.parse::<SortOrder>().unwrap_err();
+            assert!(
+                matches!(&error, LaurusError::InvalidArgument(m) if m.contains(name)),
+                "{name}: {error}"
+            );
+        }
     }
 }

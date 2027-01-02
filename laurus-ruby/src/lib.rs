@@ -22,6 +22,7 @@ mod phrase_suggest;
 mod query;
 mod schema;
 mod search;
+mod sort;
 mod spell_correction;
 mod suggest;
 mod wal;
@@ -42,6 +43,9 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
 
     // Search result & request, fusion algorithms
     search::define(ruby, &module)?;
+
+    // Sorting and distances (Issue #2143)
+    sort::define(ruby, &module)?;
 
     // A search's spell correction (Issue #1960)
     spell_correction::define(ruby, &module)?;

@@ -34,8 +34,8 @@ new \Laurus\Index(?string $path = null, ?Schema $schema = null, ?WalSyncPolicy $
 | `deleteDocuments(string $id): void` | 指定 ID の全バージョンを削除します。 |
 | `commit(): void` | バッファリングされた書き込みをフラッシュし、すべての保留中の変更を検索可能にします。 |
 | `flushWal(): void` | WAL の耐久バリアをオンデマンドで強制します。未同期の WAL レコードを同期的に fsync します。group-commit ポリシー下で実行する場合に有用です（下記参照）。 |
-| `search(mixed $query, int $limit = 10, int $offset = 0, ?array $highlight = null, ?LateInteractionRescore $rescore = null, ?GroupBy $groupBy = null, int\|bool\|null $trackTotalHits = null, ?array $spellCorrection = null): SearchResponse` | 検索クエリを実行します。`getResults()` が `SearchResult` のページの [`SearchResponse`](#searchresponse) を返します。`$trackTotalHits` で総ヒット数を求められます（Issue #1472、[総ヒット数](#総ヒット数)を参照）。`$spellCorrection` は、検索で見つかる文書が少ないときに、クエリ文字列のスペルを修正します（Issue #1960、[スペル修正](#スペル修正)を参照）。`$rescore` は上位の結果を MultiVector フィールドに対する late interaction の MaxSim で並べ替えます（Issue #1351）。[LateInteractionRescore](#lateinteractionrescore) を参照。`$rescore` にそれ以外のオブジェクトを渡すと `\TypeError` になります。`$groupBy` は結果をフィールドの値でグループ化し（Issue #1297）、このとき `$limit`/`$offset` はグループの数を数えます。[GroupBy](#groupby) を参照。`$query` が `SearchRequest` の場合は、リクエスト自身の `$limit`/`$offset`/`$highlight`/`$rescore`/`$groupBy`/`$trackTotalHits`/`$spellCorrection` を使い、他の引数は無視されます（ただし検査はされます）。`$limit` か `$offset` が負なら `\ValueError` を投げます（Issue #1609）。 |
-| `searchBatch(array $queries, int $limit = 10, int $offset = 0, ?array $highlight = null, ?GroupBy $groupBy = null, int\|bool\|null $trackTotalHits = null, ?array $spellCorrection = null): array` | 独立した複数の検索を 1 回の呼び出しで実行します。各クエリは内部の tokio ランタイム上で並列に dispatch されます。[`SearchResponse`](#searchresponse) の配列を返し、`responses[i]` は `queries[i]` のレスポンスで、自分の `getTotalHits()` と `getSpellCorrection()` を持ちます。入力が空の配列の場合は `[]` を返します。`$highlight`、`$groupBy`、`$trackTotalHits`、`$spellCorrection` はバッチ内のすべてのクエリに同一に適用されます。ただし `SearchRequest` の要素には、その要素自身の値を使います。`$rescore` パラメータはありません。`SearchRequest` の要素は、その要素自身の `$rescore` で再採点されます。`$limit` か `$offset` が負なら、`$queries` が空でも `\ValueError` を投げます（Issue #1609）。変換できないクエリやエンジンが断ったクエリは、`search` がそのクエリに投げるのと同じクラスと code の例外を投げ、メッセージの先頭に、要素の並びでのクエリの位置（配列のキーによらない）が付きます: `queries[1]: ...`（Issue #1627）。 |
+| `search(mixed $query, int $limit = 10, int $offset = 0, ?array $highlight = null, ?LateInteractionRescore $rescore = null, ?GroupBy $groupBy = null, int\|bool\|null $trackTotalHits = null, ?array $spellCorrection = null, ?SortBy $sortBy = null, ?DistanceFrom $distance = null): SearchResponse` | 検索クエリを実行します。`getResults()` が `SearchResult` のページの [`SearchResponse`](#searchresponse) を返します。`$trackTotalHits` で総ヒット数を求められます（Issue #1472、[総ヒット数](#総ヒット数)を参照）。`$spellCorrection` は、検索で見つかる文書が少ないときに、クエリ文字列のスペルを修正します（Issue #1960、[スペル修正](#スペル修正)を参照）。`$rescore` は上位の結果を MultiVector フィールドに対する late interaction の MaxSim で並べ替えます（Issue #1351）。[LateInteractionRescore](#lateinteractionrescore) を参照。`$rescore` にそれ以外のオブジェクトを渡すと `\TypeError` になります。`$groupBy` は結果をフィールドの値でグループ化し（Issue #1297）、このとき `$limit`/`$offset` はグループの数を数えます。[GroupBy](#groupby) を参照。`$sortBy` は結果をフィールドの値か距離の順に並べ、`$distance` は各結果のある点からの距離を返します（Issue #2143）。[SortBy](#sortby) と [DistanceFrom](#distancefrom) を参照。`$query` が `SearchRequest` の場合は、リクエスト自身の `$limit`/`$offset`/`$highlight`/`$rescore`/`$groupBy`/`$trackTotalHits`/`$spellCorrection`/`$sortBy`/`$distance` を使い、他の引数は無視されます（ただし検査はされます）。`$limit` か `$offset` が負なら `\ValueError` を投げます（Issue #1609）。 |
+| `searchBatch(array $queries, int $limit = 10, int $offset = 0, ?array $highlight = null, ?GroupBy $groupBy = null, int\|bool\|null $trackTotalHits = null, ?array $spellCorrection = null, ?SortBy $sortBy = null, ?DistanceFrom $distance = null): array` | 独立した複数の検索を 1 回の呼び出しで実行します。各クエリは内部の tokio ランタイム上で並列に dispatch されます。[`SearchResponse`](#searchresponse) の配列を返し、`responses[i]` は `queries[i]` のレスポンスで、自分の `getTotalHits()` と `getSpellCorrection()` を持ちます。入力が空の配列の場合は `[]` を返します。`$highlight`、`$groupBy`、`$trackTotalHits`、`$spellCorrection`、`$sortBy`、`$distance` はバッチ内のすべてのクエリに同一に適用されます。ただし `SearchRequest` の要素には、その要素自身の値を使います。`$rescore` パラメータはありません。`SearchRequest` の要素は、その要素自身の `$rescore` で再採点されます。`$limit` か `$offset` が負なら、`$queries` が空でも `\ValueError` を投げます（Issue #1609）。変換できないクエリやエンジンが断ったクエリは、`search` がそのクエリに投げるのと同じクラスと code の例外を投げ、メッセージの先頭に、要素の並びでのクエリの位置（配列のキーによらない）が付きます: `queries[1]: ...`（Issue #1627）。 |
 | `stats(): array` | インデックス統計（`"documentCount"`、`"vectorFields"`）を返します。 |
 | `suggest(string $field, string $text, ?int $numSug = null, ?string $suggestMode = null, ...): array` | 文字列の各語のスペル修正の候補を、索引済みの Text フィールドのタームから提案します（Issue #1945）。[スペル修正の候補](#スペル修正の候補)を参照してください。 |
 | `suggestPhrase(string $field, string $text, ?int $size = null, ..., mixed $smoothing = null, ...): array` | Elasticsearch の phrase suggester と同じく、文字列全体の修正候補を shingle のフィールドから提案します（Issue #2004）。[句の修正候補](#句の修正候補)を参照してください。 |
@@ -888,6 +888,8 @@ new \Laurus\SearchRequest(
     ?GroupBy $groupBy = null,
     int|bool|null $trackTotalHits = null,
     ?array $spellCorrection = null,
+    ?SortBy $sortBy = null,
+    ?DistanceFrom $distance = null,
 )
 ```
 
@@ -905,8 +907,10 @@ new \Laurus\SearchRequest(
 | `$groupBy` | 結果をグループ化する `GroupBy`（Issue #1297）。それ以外の値は `\TypeError` になります。[GroupBy](#groupby) を参照。`$highlight` と同じく、それ以前の引数もすべて渡す必要があります。 |
 | `$trackTotalHits` | レスポンスの `getTotalHits()` のために数える一致の数（Issue #1472）。`Index->search()` と同じように読みます（[総ヒット数](#総ヒット数)を参照）。ほかの値は、リクエストを作るときに `\TypeError` か `\ValueError` になります。 |
 | `$spellCorrection` | DSL 文字列の `$query` のスペルを修正します（Issue #1960）。`Index->search()` と同じように読みます（[スペル修正](#スペル修正)を参照）。読めない配列は、リクエストを作るときに例外を投げます。 |
+| `$sortBy` | 結果を並べる `SortBy`（Issue #2143）。それ以外の値は `\TypeError` になります。[SortBy](#sortby) を参照。 |
+| `$distance` | 各結果のある点からの距離を返す `DistanceFrom`（Issue #2143）。それ以外の値は `\TypeError` になります。[DistanceFrom](#distancefrom) を参照。 |
 
-`SearchRequest` を `Index->search()` に渡すと、リクエスト自身の `$limit`、`$offset`、`$highlight`、`$rescore`、`$groupBy`、`$trackTotalHits`、`$spellCorrection` が使われ、`search` の他の引数は無視されます。
+`SearchRequest` を `Index->search()` に渡すと、リクエスト自身の `$limit`、`$offset`、`$highlight`、`$rescore`、`$groupBy`、`$trackTotalHits`、`$spellCorrection`、`$sortBy`、`$distance` が使われ、`search` の他の引数は無視されます。
 
 ---
 
@@ -1019,6 +1023,98 @@ $results = $index->search($request)->getResults();
 
 ---
 
+## SortBy
+
+検索結果を、スコアの代わりに、フィールドの値か、フィールドの点と基準点との距離の順に並べます（Issue #2143）。`Index->search()` か `Index->searchBatch()` の `$sortBy` 引数、または `SearchRequest` の `$sortBy` として渡します。
+
+```php
+new \Laurus\SortBy(string $field, ?string $order = null, mixed $center = null)
+```
+
+| パラメータ | 型 | デフォルト | 説明 |
+| :--- | :--- | :--- | :--- |
+| `$field` | `string` | -- | `$center` を渡さない場合は、`_id` か、点でもベクトルでもない stored のフィールド。渡す場合は、stored の Geo か Geo3d のフィールド。 |
+| `$order` | `string\|null` | `null`（`"asc"`） | `"asc"`（`$center` を渡した場合は近い順）か `"desc"`。大文字と小文字は区別しません。 |
+| `$center` | `array\|null` | `null` | 距離を測る基準点。文書に書く形と同じ配列で、Geo フィールドには `'lat'` と `'lon'`、Geo3d フィールドには `'x'`、`'y'`、`'z'` のキーを持ちます。 |
+
+### メソッド
+
+| メソッド | 説明 |
+| :--- | :--- |
+| `getField(): string` | 並べるフィールドを返します。 |
+| `getOrder(): string` | `"asc"` か `"desc"` を返します。 |
+| `getCenter(): ?array` | 距離を測る基準点を返します。 |
+| `__toString(): string` | `SortBy(field='year', order='asc', center=null)` のような文字列表現を返します。 |
+
+### 結果とエラー
+
+`$center` を渡すと、各 `SearchResult` の `getDistance()` が距離をメートルで返します。複数の点を持つ文書は、最も近い点で測ります。点の無い文書は、昇順でも降順でも最後になり、距離を持ちません。ベクトルのクエリを含む検索は、スコアの順に並ぶので、並べ替えられません。距離の測り方と、[`GeoNearestQuery`](#geonearestquery) のほうが向く場合は、[距離によるソート](../concepts/search/lexical_search.md#距離によるソート)を参照してください。
+
+- コンストラクタは、`$order` がほかの値の場合と、`$center` が範囲の外の場合に `\ValueError` を、`$center` がそれらのキーを持つ配列でないか座標が数でない場合に `\TypeError` を投げます。
+- `Index->search()`、`Index->searchBatch()`、`SearchRequest` は、`$sortBy` にそれ以外の値を渡すと `\TypeError`（`sortBy must be a Laurus\SortBy`）を投げます。
+- フィールドは検索時、検索を始める前にエンジンがチェックします。存在しないか stored でない、点のフィールドなのに `$center` が無い、`$center` の種類と合わない、検索がベクトルのクエリを含む場合は、`sort_by: ...` を含むメッセージの `\ValueError` を投げます。
+
+### 例
+
+```php
+$schema = new Laurus\Schema();
+$schema->addTextField("category");
+$schema->addIntegerField("opened");
+$schema->addGeoField("location");
+
+$index = new Laurus\Index(null, $schema);
+$index->putDocument("ginza", ["category" => "cafe", "opened" => 2023, "location" => ["lat" => 35.6717, "lon" => 139.765]]);
+$index->putDocument("ueno", ["category" => "cafe", "opened" => 2019, "location" => ["lat" => 35.7141, "lon" => 139.7774]]);
+$index->putDocument("online", ["category" => "cafe", "opened" => 2021]);
+$index->putDocument("marunouchi", ["category" => "cafe", "opened" => 2015, "location" => ["lat" => 35.682, "lon" => 139.765]]);
+$index->commit();
+
+// 東京駅に近い順。
+$tokyoStation = ["lat" => 35.6812, "lon" => 139.7671];
+$nearest = new Laurus\SortBy("location", center: $tokyoStation);
+foreach ($index->search("category:cafe", sortBy: $nearest)->getResults() as $result) {
+    echo $result->getId(), " ", json_encode($result->getDistance()), "\n";
+}
+// marunouchi 209.49688969506573
+// ginza 1073.2472049841074
+// ueno 3774.7006110803723
+// online null
+
+// 新しい順。
+$newest = new Laurus\SortBy("opened", order: "desc");
+foreach ($index->search("category:cafe", sortBy: $newest)->getResults() as $result) {
+    echo $result->getId(), "\n";
+}
+// ginza
+// online
+// ueno
+// marunouchi
+```
+
+---
+
+## DistanceFrom
+
+検索結果のそれぞれについて、フィールドの点と基準点との距離を、メートルで `SearchResult->getDistance()` に返します（Issue #2143）。結果の順は変えません。ベクトルのクエリを含む検索を含め、どの検索でも使えます。`Index->search()` か `Index->searchBatch()` の `$distance` 引数、または `SearchRequest` の `$distance` として渡します。
+
+```php
+new \Laurus\DistanceFrom(string $field, mixed $center)
+```
+
+`$field` は stored の Geo か Geo3d のフィールドです。`$center` は [`SortBy`](#sortby) と同じ形の点で、エラーも同じです。`getField()`、`getCenter()`、`__toString()` は、`SortBy` と同じようにそれらを返します。`$center` を渡した `SortBy` は、`DistanceFrom` が無くても距離を返します。両方を渡すと、結果は `DistanceFrom` で求めた距離を持ちます。
+
+```php
+// SortBy の例のインデックス。結果はスコアの順のまま。
+$fromStation = new Laurus\DistanceFrom("location", $tokyoStation);
+foreach ($index->search("category:cafe", limit: 2, distance: $fromStation)->getResults() as $result) {
+    echo $result->getId(), " ", json_encode($result->getDistance()), "\n";
+}
+// ginza 1073.2472049841074
+// ueno 3774.7006110803723
+```
+
+---
+
 ## SearchResponse
 
 `Index->search()` が返すクラスです。`Index->searchBatch()` は、クエリごとにこれを返します（Issue #1472）。
@@ -1065,11 +1161,14 @@ $result->getDocument()    // array|null -- 取得されたフィールド値。s
 $result->getHighlights()  // array    -- 要求したフィールドごとのハイライト済みフラグメント
 $result->getGroupKey()    // mixed    -- $groupBy を指定した場合、グループの値
 $result->getInnerHits()   // array    -- $groupBy を指定した場合、グループの残りの hit
+$result->getDistance()    // float|null -- $distance か、center のある $sortBy を指定した場合、距離（メートル）
 ```
 
 `getHighlights()` は `$highlight` で指定した各フィールドをハイライト済みフラグメント（最も良いものが先頭）にマッピングします。ハイライトされなかったフィールドは配列に現れず、`$highlight` を要求しなかった場合は `[]` を返します。詳細は[ハイライト](#ハイライト)を参照してください。
 
 `$groupBy` を指定した場合、`getGroupKey()` は結果のグループが共有する値を返します（`string`、`int`、`float`、`bool`、または日時を表す RFC 3339 の `string`。値を持たない hit では `null`）。`getInnerHits()` はグループの残りの `SearchResult` を順位順に返し、それぞれ同じグループの値を持ち、自身の inner hits は持ちません。グループ化しない検索では、`null` と `[]` を返します。詳細は [GroupBy](#groupby) を参照してください。
+
+`$distance` か、`$center` のある `$sortBy` を指定した場合、`getDistance()` は文書の最も近い点と基準点との距離をメートルで返します。グループの inner hits も同じです。点の無い文書と、どちらも指定しなかった検索では `null` を返します。詳細は [DistanceFrom](#distancefrom) と [SortBy](#sortby) を参照してください。
 
 ---
 

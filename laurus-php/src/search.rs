@@ -12,9 +12,10 @@ use ext_php_rs::types::{ZendClassObject, ZendHashTable, Zval};
 use ext_php_rs::zend::ce;
 use laurus::vector::Vector;
 use laurus::{
-    DataValue, Document, FusionAlgorithm, GroupBy, HighlightConfig, HighlightOptions,
-    LexicalSearchQuery, RescoreOptions, SearchRequestBuilder, SearchResult, SpellCorrection,
-    SpellCorrectionResult, TotalHits, TotalHitsRelation, TrackTotalHits, VectorSearchQuery,
+    DataValue, DistanceFrom, Document, FusionAlgorithm, GroupBy, HighlightConfig, HighlightOptions,
+    LexicalSearchQuery, RescoreOptions, SearchRequestBuilder, SearchResult, SortField,
+    SpellCorrection, SpellCorrectionResult, TotalHits, TotalHitsRelation, TrackTotalHits,
+    VectorSearchQuery,
 };
 
 use crate::convert::{
@@ -25,6 +26,7 @@ use crate::query::{
     extract_lexical_query, is_vector_query, zval_to_lexical_search_query,
     zval_to_vector_search_query,
 };
+use crate::sort::{parse_distance_option, parse_sort_by_option};
 use crate::spell_correction::{PhpSpellCorrectionResult, parse_spell_correction};
 
 // ---------------------------------------------------------------------------
@@ -445,6 +447,9 @@ pub fn parse_group_by_option(group_by: Option<&Zval>) -> PhpResult<Option<GroupB
 ///     #1297).
 ///   - `innerHits` (array of SearchResult): With `$groupBy`, the group's
 ///     next best hits, in ranking order. Empty for an ungrouped search.
+///   - `distance` (float|null): With a `$sortBy` that has a `center`, or with
+///     `$distance`, the distance in meters of the document's closest point;
+///     null otherwise and for a document without a point (Issue #2143).
 #[php_class]
 #[php(name = "Laurus\\SearchResult")]
 pub struct PhpSearchResult {
@@ -457,6 +462,7 @@ pub struct PhpSearchResult {
     group_key: Option<DataValue>,
     /// The engine's inner hits, converted when `getInnerHits` is called.
     inner_hits: Vec<SearchResult>,
+    distance: Option<f64>,
 }
 
 #[php_impl]
@@ -516,6 +522,12 @@ impl PhpSearchResult {
             .collect()
     }
 
+    /// Return the distance in meters the search asked for, or null (Issue
+    /// #2143).
+    pub fn get_distance(&self) -> Option<f64> {
+        self.distance
+    }
+
     /// Return a string representation.
     pub fn __to_string(&self) -> String {
         format!("SearchResult(id='{}', score={:.4})", self.id, self.score)
@@ -539,6 +551,7 @@ pub fn to_php_search_result(r: SearchResult) -> PhpSearchResult {
         highlights: r.highlights,
         group_key: r.group_key,
         inner_hits: r.inner_hits,
+        distance: r.distance,
     }
 }
 
@@ -759,6 +772,10 @@ pub struct PhpSearchRequest {
     track_total_hits: TrackTotalHits,
     /// The spell correction of the query string (Issue #1960).
     spell_correction: Option<SpellCorrection>,
+    /// What to order the results by, instead of by score (Issue #2143).
+    sort_by: Option<SortField>,
+    /// The distance to return with each result (Issue #2143).
+    distance: Option<DistanceFrom>,
 }
 
 #[php_impl]
@@ -794,6 +811,10 @@ impl PhpSearchRequest {
     ///   `false`/`null` (the default), read as `Index::search`'s.
     /// * `spellCorrection` - An array correcting the spelling of the query
     ///   string (Issue #1960), read as `Index::search`'s.
+    /// * `sortBy` - `SortBy` ordering the results by the value of a field or
+    ///   the distance of its points, instead of by score (Issue #2143).
+    /// * `distance` - `DistanceFrom` returning a distance with each result
+    ///   (Issue #2143).
     ///
     /// # Errors
     ///
@@ -802,7 +823,8 @@ impl PhpSearchRequest {
     /// `null`, an `RRF` nor a `WeightedSum` (Issue #1555), or if
     /// `trackTotalHits` is not `null`, a bool or an int (Issue #1472).
     /// Throws what `Index::search` throws for a `spellCorrection` it cannot
-    /// read.
+    /// read, and `\TypeError` if `sortBy` is not a `SortBy` or `distance` not
+    /// a `DistanceFrom` (Issue #2143).
     #[php(defaults(limit = 10, offset = 0))]
     #[allow(clippy::too_many_arguments)]
     pub fn __construct(
@@ -818,6 +840,8 @@ impl PhpSearchRequest {
         groupBy: Option<&Zval>,
         trackTotalHits: Option<&Zval>,
         spellCorrection: Option<&Zval>,
+        sortBy: Option<&Zval>,
+        distance: Option<&Zval>,
     ) -> PhpResult<Self> {
         // A query or fusion left out is the same as `null` (Issue #1613).
         fn present(zv: Option<&Zval>) -> Option<&Zval> {
@@ -866,6 +890,8 @@ impl PhpSearchRequest {
         let group_by = parse_group_by_option(groupBy)?;
         let track_total_hits = parse_track_total_hits_option("SearchRequest", trackTotalHits)?;
         let spell_correction = parse_spell_correction("SearchRequest", spellCorrection)?;
+        let sort_by = parse_sort_by_option(sortBy)?;
+        let distance = parse_distance_option(distance)?;
 
         Ok(Self {
             query: q,
@@ -880,6 +906,8 @@ impl PhpSearchRequest {
             group_by,
             track_total_hits,
             spell_correction,
+            sort_by,
+            distance,
         })
     }
 
@@ -928,6 +956,9 @@ impl PhpSearchRequest {
         if let Some(spell_correction) = &self.spell_correction {
             builder = builder.spell_correction(spell_correction.clone());
         }
+        // Likewise; the engine refuses a sort beside a vector query (Issue
+        // #2143).
+        builder = sorted_and_measured(builder, self.sort_by.as_ref(), self.distance.as_ref());
 
         // `query` with `lexical_query` / `vector_query` (Issue #1372). A DSL
         // string is searched together with `vector_query` (the engine adds
@@ -1007,6 +1038,22 @@ impl PhpSearchRequest {
 // Helper: build a SearchRequest from `Index->search()` arguments
 // ---------------------------------------------------------------------------
 
+/// Set what `builder` sorts by and the distance it returns, if any (Issue
+/// #2143).
+fn sorted_and_measured(
+    mut builder: SearchRequestBuilder,
+    sort_by: Option<&SortField>,
+    distance: Option<&DistanceFrom>,
+) -> SearchRequestBuilder {
+    if let Some(sort_by) = sort_by {
+        builder = builder.sort_by(sort_by.clone());
+    }
+    if let Some(distance) = distance {
+        builder = builder.distance(distance.field.clone(), distance.center);
+    }
+    builder
+}
+
 /// Build a [`laurus::SearchRequest`] from the arguments passed to
 /// `Index->search($query, $limit, $offset, $highlight, $rescore)`.
 ///
@@ -1017,9 +1064,9 @@ impl PhpSearchRequest {
 /// - `VectorQuery` or `VectorTextQuery`
 ///
 /// When `query` is a `SearchRequest`, `limit`/`offset`/`highlight`/`rescore`/
-/// `groupBy`/`trackTotalHits`/`spellCorrection` are used as-is from the
-/// request without overriding — same precedent as `limit`/`offset` already
-/// had here before highlighting existed.
+/// `groupBy`/`trackTotalHits`/`spellCorrection`/`sortBy`/`distance` are used
+/// as-is from the request without overriding — same precedent as
+/// `limit`/`offset` already had here before highlighting existed.
 ///
 /// # Arguments
 ///
@@ -1032,6 +1079,8 @@ impl PhpSearchRequest {
 /// * `track_total_hits` - Already-parsed `$trackTotalHits` (Issue #1472).
 /// * `spell_correction` - Already-parsed `$spellCorrection`, if it was
 ///   given (Issue #1960).
+/// * `sort_by` - Already-parsed `$sortBy`, if it was given (Issue #2143).
+/// * `distance` - Already-parsed `$distance`, if it was given (Issue #2143).
 ///
 /// # Returns
 ///
@@ -1046,6 +1095,8 @@ pub fn build_request_from_php(
     group_by: Option<&GroupBy>,
     track_total_hits: TrackTotalHits,
     spell_correction: Option<&SpellCorrection>,
+    sort_by: Option<&SortField>,
+    distance: Option<&DistanceFrom>,
 ) -> PhpResult<laurus::SearchRequest> {
     // Full SearchRequest object
     if let Some(req_obj) = <&ZendClassObject<PhpSearchRequest>>::from_zval(query) {
@@ -1072,6 +1123,7 @@ pub fn build_request_from_php(
     if let Some(spell_correction) = spell_correction {
         builder = builder.spell_correction(spell_correction.clone());
     }
+    builder = sorted_and_measured(builder, sort_by, distance);
 
     // DSL string
     if let Some(s) = String::from_zval(query) {

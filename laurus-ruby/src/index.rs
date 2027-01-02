@@ -14,6 +14,7 @@ use crate::search::{
     RbSearchResponse, build_request_from_rb, rb_to_group_by, rb_to_highlight_options,
     rb_to_rescore_options, rb_to_track_total_hits, to_rb_search_response,
 };
+use crate::sort::{rb_to_distance, rb_to_sort_by};
 use crate::spell_correction::rb_to_spell_correction;
 use crate::suggest::{suggest_request, suggest_response_to_hash};
 use crate::wal::RbWalSyncPolicy;
@@ -427,6 +428,12 @@ impl RbIndex {
     ///     its field that read as it does, for a Japanese word typed with
     ///     the wrong kanji for its reading, on a field that records
     ///     readings. The query must be a DSL string.
+    ///   - `sort_by:` - `SortBy` ordering the results by the value of a
+    ///     field, or by the distance of its points from a center, instead of
+    ///     by score (Issue #2143). It cannot be combined with a vector query.
+    ///   - `distance:` - `DistanceFrom` returning with each result the
+    ///     distance in meters of a field's points from a center, whatever the
+    ///     results are ordered by (Issue #2143).
     ///
     /// When `query` is a `SearchRequest`, the keyword arguments are ignored
     /// in favor of the request's own values.
@@ -448,19 +455,26 @@ impl RbIndex {
     /// a key it does not take, and, naming the key, `TypeError` or
     /// `ArgumentError` for a value it cannot read or the engine refuses;
     /// `ArgumentError` from the engine for a query that is not a DSL string.
+    /// Raises `TypeError` if `sort_by:` is not a `SortBy` or `distance:` not
+    /// a `DistanceFrom`, and `ArgumentError` from the engine for one it
+    /// cannot use: a `sort_by:` beside a vector query, or a field that is
+    /// unknown, not stored or of another kind.
     fn search(&self, args: &[Value]) -> Result<RbSearchResponse, Error> {
         let ruby = Ruby::get().expect("called from Ruby thread");
         let args = scan_args::<(Value,), (), (), (), RHash, ()>(args)?;
         let (query,) = args.required;
         // `Option<Option<Value>>`: an explicit `nil` for `highlight:`,
-        // `rescore:`, `group_by:`, `track_total_hits:` or
-        // `spell_correction:` is the same as leaving it out (Issue #1616).
+        // `rescore:`, `group_by:`, `track_total_hits:`, `spell_correction:`,
+        // `sort_by:` or `distance:` is the same as leaving it out (Issue
+        // #1616).
         let kwargs = get_kwargs::<
             _,
             (),
             (
                 Option<usize>,
                 Option<usize>,
+                Option<Option<Value>>,
+                Option<Option<Value>>,
                 Option<Option<Value>>,
                 Option<Option<Value>>,
                 Option<Option<Value>>,
@@ -479,10 +493,21 @@ impl RbIndex {
                 "group_by",
                 "track_total_hits",
                 "spell_correction",
+                "sort_by",
+                "distance",
             ],
         )?;
-        let (limit, offset, highlight, rescore, group_by, track_total_hits, spell_correction) =
-            kwargs.optional;
+        let (
+            limit,
+            offset,
+            highlight,
+            rescore,
+            group_by,
+            track_total_hits,
+            spell_correction,
+            sort_by,
+            distance,
+        ) = kwargs.optional;
         let limit = limit.unwrap_or(10);
         let offset = offset.unwrap_or(0);
         let highlight = highlight
@@ -496,6 +521,8 @@ impl RbIndex {
             .flatten()
             .map(rb_to_spell_correction)
             .transpose()?;
+        let sort_by = sort_by.flatten().map(rb_to_sort_by).transpose()?;
+        let distance = distance.flatten().map(rb_to_distance).transpose()?;
 
         let request = build_request_from_rb(
             query,
@@ -506,6 +533,8 @@ impl RbIndex {
             group_by.as_ref(),
             track_total_hits,
             spell_correction.as_ref(),
+            sort_by.as_ref(),
+            distance.as_ref(),
         )?;
 
         let engine = self.engine()?;
@@ -542,6 +571,10 @@ impl RbIndex {
     ///   - `spell_correction:` - Correct the spelling of each query string,
     ///     read as `search`'s (Issue #1960). A `SearchRequest` entry uses its
     ///     own.
+    ///   - `sort_by:` - `SortBy` applied identically to every query in the
+    ///     batch (Issue #2143). A `SearchRequest` entry uses its own.
+    ///   - `distance:` - `DistanceFrom` applied identically to every query in
+    ///     the batch (Issue #2143). A `SearchRequest` entry uses its own.
     ///
     /// # Returns
     ///
@@ -554,8 +587,8 @@ impl RbIndex {
     /// Raises the exception `search` raises for a query that cannot be
     /// converted or that the engine rejects, its message starting with
     /// `queries[i]: ` for the query's position `i` (Issue #1627), and the
-    /// exception `search` raises for `track_total_hits:` or
-    /// `spell_correction:`.
+    /// exception `search` raises for `track_total_hits:`,
+    /// `spell_correction:`, `sort_by:` or `distance:`.
     ///
     /// Issue [#719](https://github.com/mosuka/laurus/issues/719)
     /// Phase 3d of [#648](https://github.com/mosuka/laurus/issues/648).
@@ -564,14 +597,16 @@ impl RbIndex {
         let args = scan_args::<(Value,), (), (), (), RHash, ()>(args)?;
         let (queries,) = args.required;
         // `Option<Option<Value>>`: an explicit `nil` for `highlight:`,
-        // `group_by:`, `track_total_hits:` or `spell_correction:` is the
-        // same as leaving it out (Issue #1616).
+        // `group_by:`, `track_total_hits:`, `spell_correction:`, `sort_by:`
+        // or `distance:` is the same as leaving it out (Issue #1616).
         let kwargs = get_kwargs::<
             _,
             (),
             (
                 Option<usize>,
                 Option<usize>,
+                Option<Option<Value>>,
+                Option<Option<Value>>,
                 Option<Option<Value>>,
                 Option<Option<Value>>,
                 Option<Option<Value>>,
@@ -588,10 +623,20 @@ impl RbIndex {
                 "group_by",
                 "track_total_hits",
                 "spell_correction",
+                "sort_by",
+                "distance",
             ],
         )?;
-        let (limit, offset, highlight, group_by, track_total_hits, spell_correction) =
-            kwargs.optional;
+        let (
+            limit,
+            offset,
+            highlight,
+            group_by,
+            track_total_hits,
+            spell_correction,
+            sort_by,
+            distance,
+        ) = kwargs.optional;
         let limit = limit.unwrap_or(10);
         let offset = offset.unwrap_or(0);
         let highlight = highlight
@@ -604,6 +649,8 @@ impl RbIndex {
             .flatten()
             .map(rb_to_spell_correction)
             .transpose()?;
+        let sort_by = sort_by.flatten().map(rb_to_sort_by).transpose()?;
+        let distance = distance.flatten().map(rb_to_distance).transpose()?;
 
         let queries_array: RArray = TryConvert::try_convert(queries).map_err(|_| {
             Error::new(
@@ -629,6 +676,8 @@ impl RbIndex {
                 group_by.as_ref(),
                 track_total_hits,
                 spell_correction.as_ref(),
+                sort_by.as_ref(),
+                distance.as_ref(),
             )
             .map_err(|e| with_context(e, &format!("queries[{index}]")))?;
             requests.push(request);

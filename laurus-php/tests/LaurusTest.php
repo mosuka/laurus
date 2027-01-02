@@ -4065,6 +4065,284 @@ class LaurusTest extends TestCase
         }
     }
 
+    // ── Sorting and distances (Issue #2143) ──────────────────────────────
+
+    private const SORT_CENTER = ["lat" => 10.0, "lon" => 30.0];
+    private const SORT_ORIGIN = ["x" => 0.0, "y" => 0.0, "z" => 0.0];
+
+    /**
+     * The kind, the year, how many degrees north of the center each point is,
+     * the position (5, 50, 300 or 2,000 m from the origin) and the vector of
+     * each place. They are in none of the orders the tests expect. "twin" has
+     * two points, and "nowhere" has none.
+     */
+    private const SORT_PLACES = [
+        "far" => ["cafe", 2002, [0.1], [0.0, 0.0, 300.0], [1.0, 0.0]],
+        "near" => ["cafe", 2003, [0.001], [3.0, 4.0, 0.0], [0.0, 1.0]],
+        "nowhere" => ["cafe", 2000, null, null, [0.9, 0.1]],
+        "twin" => ["cafe", 2004, [1.0, 0.05], [2000.0, 0.0, 0.0], [0.5, 0.5]],
+        "mid" => ["cafe", 2001, [0.01], [0.0, 30.0, 40.0], [0.6, 0.4]],
+        "bar" => ["bar", 1999, [0.0], [0.0, 0.0, 0.0], [0.1, 0.9]],
+    ];
+
+    /** How many degrees from the center each cafe is, the nearest first. */
+    private const SORT_DEGREES = ["near" => 0.001, "mid" => 0.01, "twin" => 0.05, "far" => 0.1, "nowhere" => null];
+    private const SORT_POSITIONS = ["near" => 5.0, "mid" => 50.0, "far" => 300.0, "twin" => 2000.0, "nowhere" => null];
+    private const SORT_FARTHEST_FIRST = ["far", "twin", "mid", "near", "nowhere"];
+    private const SORT_BY_YEAR = ["nowhere", "mid", "far", "near", "twin"];
+
+    private function createSortIndex(): Laurus\Index
+    {
+        $schema = new Laurus\Schema();
+        $schema->addTextField("kind");
+        $schema->addIntegerField("year");
+        $schema->addGeoField("location", multiValued: true);
+        $schema->addGeoField("unstored", stored: false);
+        $schema->addGeo3dField("position");
+        $schema->addFlatField("vec", 2);
+        $idx = new Laurus\Index(null, $schema);
+        foreach (self::SORT_PLACES as $id => [$kind, $year, $degrees, $position, $vec]) {
+            $doc = ["kind" => $kind, "year" => $year, "vec" => $vec];
+            if ($degrees !== null) {
+                $doc["location"] = array_map(fn ($d) => ["lat" => 10.0 + $d, "lon" => 30.0], $degrees);
+                $doc["unstored"] = $doc["location"][0];
+                $doc["position"] = array_combine(["x", "y", "z"], $position);
+            }
+            $idx->putDocument($id, $doc);
+            // Two segments, so that the order is merged from both.
+            if ($id === "nowhere") {
+                $idx->commit();
+            }
+        }
+        $idx->commit();
+        return $idx;
+    }
+
+    private function nearCenter(?string $order = null): Laurus\SortBy
+    {
+        return new Laurus\SortBy("location", $order, self::SORT_CENTER);
+    }
+
+    private function fromCenter(): Laurus\DistanceFrom
+    {
+        return new Laurus\DistanceFrom("location", self::SORT_CENTER);
+    }
+
+    /**
+     * The distances from the center of the places `$ids`, in this order.
+     *
+     * @return array<string, ?float>
+     */
+    private static function sortDistances(array $ids): array
+    {
+        return array_combine($ids, array_map(function ($id) {
+            $degrees = self::SORT_DEGREES[$id];
+            return $degrees === null ? null : 6371000.0 * deg2rad($degrees);
+        }, $ids));
+    }
+
+    /** @return array<string, ?float> */
+    private static function sortPositions(array $ids): array
+    {
+        return array_combine($ids, array_map(fn ($id) => self::SORT_POSITIONS[$id], $ids));
+    }
+
+    /** The results are `$expected`, ids with their distances, in this order. */
+    private function assertDistances(array $expected, array $results): void
+    {
+        $this->assertSame(array_keys($expected), array_map(fn ($r) => $r->getId(), $results));
+        foreach ($results as $result) {
+            $distance = $expected[$result->getId()];
+            if ($distance === null) {
+                $this->assertNull($result->getDistance());
+            } else {
+                $this->assertEqualsWithDelta($distance, $result->getDistance(), 1e-6);
+            }
+        }
+    }
+
+    public function testSortByDistanceOrdersTheResults(): void
+    {
+        $idx = $this->createSortIndex();
+        $nearest = array_keys(self::SORT_DEGREES);
+        $this->assertDistances(
+            self::sortDistances($nearest),
+            $idx->search("kind:cafe", sortBy: $this->nearCenter())->getResults()
+        );
+        // "twin" counts with its closest point, and "nowhere" is still last.
+        $this->assertDistances(
+            self::sortDistances(self::SORT_FARTHEST_FIRST),
+            $idx->search("kind:cafe", sortBy: $this->nearCenter("desc"))->getResults()
+        );
+        $this->assertDistances(
+            self::sortDistances(["mid", "twin"]),
+            $idx->search("kind:cafe", 2, 1, sortBy: $this->nearCenter())->getResults()
+        );
+        // A Geo3d field is measured in a straight line.
+        $this->assertDistances(
+            self::SORT_POSITIONS,
+            $idx->search(
+                "kind:cafe",
+                sortBy: new Laurus\SortBy("position", center: self::SORT_ORIGIN)
+            )->getResults()
+        );
+    }
+
+    public function testSortByOrdersTheResultsByAField(): void
+    {
+        $idx = $this->createSortIndex();
+        foreach ([
+            [null, self::SORT_BY_YEAR],
+            ["ASC", self::SORT_BY_YEAR],
+            ["desc", array_reverse(self::SORT_BY_YEAR)],
+        ] as [$order, $expected]) {
+            $results = $idx->search("kind:cafe", sortBy: new Laurus\SortBy("year", $order, null))->getResults();
+            $this->assertDistances(array_fill_keys($expected, null), $results);
+        }
+    }
+
+    public function testDistanceDoesNotOrderTheResults(): void
+    {
+        $idx = $this->createSortIndex();
+        $plain = $idx->search("kind:cafe", sortBy: null, distance: null)->getResults();
+        $order = array_map(fn ($r) => $r->getId(), $plain);
+        $this->assertNotSame(array_keys(self::SORT_DEGREES), $order);
+        $this->assertDistances(array_fill_keys($order, null), $plain);
+        $this->assertDistances(
+            self::sortDistances($order),
+            $idx->search("kind:cafe", distance: $this->fromCenter())->getResults()
+        );
+        // Beside a vector query, and in the hits of a group.
+        $vector = new Laurus\VectorQuery("vec", [1.0, 0.0]);
+        $this->assertDistances(
+            self::sortDistances(["far", "nowhere", "mid"]),
+            $idx->search($vector, 3, distance: $this->fromCenter())->getResults()
+        );
+        $groups = $idx->search(
+            "kind:cafe",
+            groupBy: new Laurus\GroupBy("kind", groupSize: 5),
+            distance: $this->fromCenter()
+        )->getResults();
+        $this->assertCount(1, $groups);
+        $hits = [$groups[0], ...$groups[0]->getInnerHits()];
+        $ids = array_map(fn ($r) => $r->getId(), $hits);
+        $this->assertEqualsCanonicalizing(array_keys(self::SORT_DEGREES), $ids);
+        $this->assertDistances(self::sortDistances($ids), $hits);
+    }
+
+    public function testSearchRequestAndSearchBatchTakeASortByAndADistance(): void
+    {
+        $idx = $this->createSortIndex();
+        $fromOrigin = new Laurus\DistanceFrom("position", self::SORT_ORIGIN);
+        // The distance asked for wins over the one from the sort's center.
+        $expected = self::sortPositions(self::SORT_FARTHEST_FIRST);
+        $this->assertDistances(
+            $expected,
+            $idx->search("kind:cafe", sortBy: $this->nearCenter("desc"), distance: $fromOrigin)->getResults()
+        );
+        $request = new Laurus\SearchRequest(
+            lexicalQuery: new Laurus\TermQuery("kind", "cafe"),
+            sortBy: $this->nearCenter("desc"),
+            distance: $fromOrigin,
+        );
+        $this->assertDistances($expected, $idx->search($request)->getResults());
+
+        // The request in the batch keeps its own.
+        $batch = $idx->searchBatch(
+            ["kind:cafe", $request],
+            sortBy: new Laurus\SortBy("year"),
+            distance: $this->fromCenter()
+        );
+        $this->assertDistances(self::sortDistances(self::SORT_BY_YEAR), $batch[0]->getResults());
+        $this->assertDistances($expected, $batch[1]->getResults());
+    }
+
+    public function testSortByAndDistanceFromAccessorsAndString(): void
+    {
+        $sortBy = new Laurus\SortBy(field: "location", order: "DESC", center: self::SORT_CENTER);
+        $this->assertSame(
+            ["location", "desc", self::SORT_CENTER],
+            [$sortBy->getField(), $sortBy->getOrder(), $sortBy->getCenter()]
+        );
+        $this->assertSame("SortBy(field='location', order='desc', center=[lat=10, lon=30])", (string) $sortBy);
+        $byYear = new Laurus\SortBy("year");
+        $this->assertSame(["asc", null], [$byYear->getOrder(), $byYear->getCenter()]);
+        $this->assertSame("SortBy(field='year', order='asc', center=null)", (string) $byYear);
+
+        $distance = new Laurus\DistanceFrom("position", self::SORT_ORIGIN);
+        $this->assertSame(["position", self::SORT_ORIGIN], [$distance->getField(), $distance->getCenter()]);
+        $this->assertSame("DistanceFrom(field='position', center=[x=0, y=0, z=0])", (string) $distance);
+    }
+
+    public function testSortByAndDistanceFromRejectAValueTheyCannotRead(): void
+    {
+        $shape = "center must be an array with the keys 'lat' and 'lon' for a Geo field";
+        foreach ([
+            [[10.0, 30.0], \TypeError::class, $shape],
+            ["tokyo", \TypeError::class, $shape],
+            [new \stdClass(), \TypeError::class, $shape],
+            [["lat" => 10.0], \TypeError::class, $shape],
+            [["lat" => 95.0, "lon" => 0.0], \ValueError::class, "latitude: 95"],
+            [["lat" => "x", "lon" => 0.0], \TypeError::class, "center: 'lat' must be a float"],
+        ] as [$center, $class, $message]) {
+            foreach ([
+                fn () => new Laurus\SortBy("location", center: $center),
+                fn () => new Laurus\DistanceFrom("location", $center),
+            ] as $build) {
+                $thrown = $this->thrownBy($build);
+                $this->assertInstanceOf($class, $thrown, $message);
+                $this->assertStringContainsString($message, $thrown->getMessage());
+            }
+        }
+        // A null center is the same as none for a sort, which is then by value.
+        $thrown = $this->thrownBy(fn () => new Laurus\DistanceFrom("location", null));
+        $this->assertInstanceOf(\TypeError::class, $thrown);
+        $this->assertStringContainsString($shape, $thrown->getMessage());
+        $thrown = $this->thrownBy(fn () => new Laurus\SortBy("year", "down"));
+        $this->assertInstanceOf(\ValueError::class, $thrown);
+        $this->assertStringContainsString('unknown sort order "down"', $thrown->getMessage());
+    }
+
+    public function testSortByAndDistanceMustBeTheirClasses(): void
+    {
+        $idx = $this->createSortIndex();
+        foreach ([
+            "search" => fn (...$args) => $idx->search("kind:cafe", ...$args),
+            "searchBatch" => fn (...$args) => $idx->searchBatch([], ...$args),
+            "SearchRequest" => fn (...$args) => new Laurus\SearchRequest(...$args),
+        ] as $name => $call) {
+            $thrown = $this->thrownBy(fn () => $call(sortBy: "year"));
+            $this->assertInstanceOf(\TypeError::class, $thrown, $name);
+            $this->assertSame("sortBy must be a Laurus\\SortBy", $thrown->getMessage());
+            $thrown = $this->thrownBy(fn () => $call(distance: $this->nearCenter()));
+            $this->assertInstanceOf(\TypeError::class, $thrown, $name);
+            $this->assertSame("distance must be a Laurus\\DistanceFrom", $thrown->getMessage());
+        }
+    }
+
+    public function testTheEngineRefusesASortByOrADistanceItCannotUse(): void
+    {
+        $idx = $this->createSortIndex();
+        $vector = new Laurus\VectorQuery("vec", [1.0, 0.0]);
+        foreach ([
+            ["unknown field 'yaer'", "kind:cafe", ["sortBy" => new Laurus\SortBy("yaer")]],
+            ["give a center", "kind:cafe", ["sortBy" => new Laurus\SortBy("location")]],
+            ["is not stored", "kind:cafe",
+                ["sortBy" => new Laurus\SortBy("unstored", center: self::SORT_CENTER)]],
+            ["is a Geo3d field", "kind:cafe",
+                ["sortBy" => new Laurus\SortBy("position", center: self::SORT_CENTER)]],
+            ["holds no points", "kind:cafe",
+                ["distance" => new Laurus\DistanceFrom("year", self::SORT_CENTER)]],
+            ["is a Geo field", "kind:cafe",
+                ["distance" => new Laurus\DistanceFrom("location", self::SORT_ORIGIN)]],
+            ["cannot be combined with a vector query", $vector, ["sortBy" => $this->nearCenter()]],
+        ] as [$message, $query, $args]) {
+            $thrown = $this->thrownBy(fn () => $idx->search($query, ...$args));
+            $this->assertInstanceOf(\ValueError::class, $thrown, $message);
+            $this->assertStringContainsString($message, $thrown->getMessage());
+        }
+    }
+
     // ── Parameter names (Issue #1694) ────────────────────────────────────
 
     /**

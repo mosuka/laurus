@@ -13,7 +13,7 @@ Index.search: highlight.fragmentSize must be an integer from 0 to 4294967295, go
 
 ## オブジェクトの引数
 
-文書、options オブジェクト（`highlight`・`rescore`・`groupBy`・`spellCorrection`・`SearchRequest` の options、`suggest` と `suggestPhrase` の options）、`addAnalyzer` のコンポーネント、`addEmbedder` の設定は、どの深さでも、オブジェクト自身の列挙できるキーだけを読みます。`JSON.stringify` が書き出すキーと同じです（Issue #2014）。prototype やクラスの getter から継承しただけのキーは、読みも拒否もしません。HTTP ゲートウェイには、そうしたキーが届かないのと同じです。値の変換はこれまでどおりで、たとえば `Date` は、`JSON.stringify` と違って文字列になりません。
+文書、options オブジェクト（`highlight`・`rescore`・`groupBy`・`spellCorrection`・`sortBy`・`distance`・`SearchRequest` の options、`suggest` と `suggestPhrase` の options）、`addAnalyzer` のコンポーネント、`addEmbedder` の設定は、どの深さでも、オブジェクト自身の列挙できるキーだけを読みます。`JSON.stringify` が書き出すキーと同じです（Issue #2014）。prototype やクラスの getter から継承しただけのキーは、読みも拒否もしません。HTTP ゲートウェイには、そうしたキーが届かないのと同じです。値の変換はこれまでどおりで、たとえば `Date` は、`JSON.stringify` と違って文字列になりません。
 
 ```javascript
 // prototype の `extra` は拒否されず、prototype の `numSug` は読まれない。
@@ -63,12 +63,12 @@ class Index {
 | `deleteDocuments(id)` | 指定 ID の全バージョンを削除。 |
 | `commit()` | 書き込みをフラッシュし変更を検索可能にする。 |
 | `flushWal()` | WAL の永続性バリアを強制する。[WAL 同期ポリシー / 永続性](#wal-同期ポリシー--永続性)を参照。 |
-| `search(query, limit?, offset?, highlight?, rescore?, groupBy?, trackTotalHits?, spellCorrection?)` | DSL 文字列で検索。`trackTotalHits` で総ヒット数を求められます。[総ヒット数](#総ヒット数)を参照。`spellCorrection` は、検索で見つかる文書が少ないときに、クエリのスペルを修正します。[スペル修正](#スペル修正)を参照。`rescore` は上位の結果を late interaction で並べ替えます。[Late interaction による再採点（Rescore）](#late-interaction-による再採点rescore)を参照。`groupBy` は結果をフィールドの値でグループ化します。[検索結果のグループ化](#検索結果のグループ化)を参照。 |
+| `search(query, limit?, offset?, highlight?, rescore?, groupBy?, trackTotalHits?, spellCorrection?, sortBy?, distance?)` | DSL 文字列で検索。`trackTotalHits` で総ヒット数を求められます。[総ヒット数](#総ヒット数)を参照。`spellCorrection` は、検索で見つかる文書が少ないときに、クエリのスペルを修正します。[スペル修正](#スペル修正)を参照。`rescore` は上位の結果を late interaction で並べ替えます。[Late interaction による再採点（Rescore）](#late-interaction-による再採点rescore)を参照。`groupBy` は結果をフィールドの値でグループ化します。[検索結果のグループ化](#検索結果のグループ化)を参照。`sortBy` は結果をフィールドの値か距離の順に並べ、`distance` は各結果のある点からの距離を返します。[並べ替えと距離](#並べ替えと距離)を参照。 |
 | `searchTerm(field, term, limit?, offset?, highlight?)` | 完全一致 Term 検索。 |
 | `searchVector(field, vector, limit?, offset?)` | 事前計算ベクトルで検索。成分はすべて有限でなければならない（[VectorQuery](#vectorquery)を参照）。 |
 | `searchVectorText(field, text, limit?, offset?)` | テキストを自動埋め込みして検索。 |
 | `searchWithRequest(request)` | `SearchRequest` で検索。総ヒット数は、その `trackTotalHits` で求めます。 |
-| `searchBatch(queries, limit?, offset?, highlight?, groupBy?, trackTotalHits?, spellCorrection?)` | 複数の DSL 文字列クエリを並列実行します。戻り値は `Promise<SearchResponse[]>` で、`responses[i]` は `queries[i]` のレスポンスです。各レスポンスは自分の `totalHits` と `spellCorrection` を持ちます。空入力の場合は `[]` を返します。`highlight`、`groupBy`、`trackTotalHits`、`spellCorrection` はすべてのクエリに同一に適用されます。文字列でない要素は、code `StringExpected` と位置を示すメッセージ（`queries[1]: expected a DSL string, got a number`）の例外を投げます。エンジンが断ったクエリは、`search` がそのクエリに投げるのと同じ例外を投げ、メッセージの先頭にクエリの位置が付きます: `queries[1]: ...`（Issue #1627）。 |
+| `searchBatch(queries, limit?, offset?, highlight?, groupBy?, trackTotalHits?, spellCorrection?, sortBy?, distance?)` | 複数の DSL 文字列クエリを並列実行します。戻り値は `Promise<SearchResponse[]>` で、`responses[i]` は `queries[i]` のレスポンスです。各レスポンスは自分の `totalHits` と `spellCorrection` を持ちます。空入力の場合は `[]` を返します。`highlight`、`groupBy`、`trackTotalHits`、`spellCorrection`、`sortBy`、`distance` はすべてのクエリに同一に適用されます。文字列でない要素は、code `StringExpected` と位置を示すメッセージ（`queries[1]: expected a DSL string, got a number`）の例外を投げます。エンジンが断ったクエリは、`search` がそのクエリに投げるのと同じ例外を投げ、メッセージの先頭にクエリの位置が付きます: `queries[1]: ...`（Issue #1627）。 |
 | `stats()` | インデックス統計（`documentCount`、`vectorFields`）を返す。 |
 | `suggest(field, text, options?)` | 文字列の各語のスペル修正の候補を、索引済みの Text フィールドのタームから提案する（Issue #1945）。[スペル修正の候補](#スペル修正の候補)を参照。 |
 | `suggestPhrase(field, text, options?)` | Elasticsearch の phrase suggester と同じく、文字列全体の修正候補を shingle のフィールドから提案する（Issue #2004）。[句の修正候補](#句の修正候補)を参照。 |
@@ -967,6 +967,8 @@ interface SearchRequestOptions {
   groupBy?: GroupByOptions | null;
   trackTotalHits?: number | boolean | null; // 総ヒット数を参照
   spellCorrection?: SpellCorrectionOptions | null; // スペル修正を参照
+  sortBy?: SortByOptions | null;         // 並べ替えと距離を参照
+  distance?: DistanceFromOptions | null; // 並べ替えと距離を参照
 }
 
 class SearchRequest {
@@ -977,14 +979,15 @@ class SearchRequest {
 コンストラクタにはプリミティブな options を渡し、多態クエリ句は下記の
 per-type セッターで設定します。`BooleanQuery` 同様、`napi-derive` の
 `Either<&T, ...>` バリデーション制限を回避するため per-type 化されています。
-`highlight`、`rescore`、`groupBy`、`trackTotalHits`、`spellCorrection` はプレーンなデータ（クラスインスタンスの
-ユニオンではない）なので、セッターを介さず `SearchRequestOptions` に直接持たせています。
-コンストラクタは、`limit` と同じく `trackTotalHits` を、`search` と同じく
-`spellCorrection` を検査します（Issue #1960）。
+`highlight`、`rescore`、`groupBy`、`trackTotalHits`、`spellCorrection`、`sortBy`、`distance` は
+プレーンなデータ（クラスインスタンスのユニオンではない）なので、セッターを介さず
+`SearchRequestOptions` に直接持たせています。コンストラクタは、`limit` と同じく
+`trackTotalHits` を、`search` と同じく `spellCorrection`、`sortBy`、`distance` を
+検査します（Issue #1960、#2143）。
 
-options、`highlight`、`rescore`、`groupBy` が受けないキーを渡すと、コンストラクタは
+options、`highlight`、`rescore`、`groupBy`、`sortBy`、`distance` が受けないキーを渡すと、コンストラクタは
 そのキーを名指しして code `InvalidArg` の例外を投げます（Issue #1969）。たとえば
-``SearchRequest: unknown field `limt`, expected one of `queryDsl`, `limit`, `offset`, `highlight`, `rescore`, `groupBy`, `trackTotalHits`, `spellCorrection` ``
+``SearchRequest: unknown field `limt`, expected one of `queryDsl`, `limit`, `offset`, `highlight`, `rescore`, `groupBy`, `trackTotalHits`, `spellCorrection`, `sortBy`, `distance` ``
 です。以前は、このようなキーは誤りにならずに捨てられていました。
 
 値が `undefined` か `null` のキーは、受けるキーでも受けないキーでも、HTTP ゲートウェイと
@@ -1195,6 +1198,98 @@ req.setLexicalTerm(new TermQuery("body", "lifetimes"));
 const grouped = (await index.searchWithRequest(req)).results;
 ```
 
+### 並べ替えと距離
+
+`search` と `searchBatch`（末尾の `sortBy` と `distance` 引数）、`SearchRequestOptions`
+は、省略可能な 2 つのオブジェクトを受け付けます（Issue #2143）。`sortBy` は、結果を
+スコアの代わりに、フィールドの値か、フィールドの点と基準点との距離の順に並べます。
+`distance` は、結果の順を変えずに、各結果の基準点からの距離を返します。
+
+```typescript
+// index.d.ts では JsSortByOptions としてエクスポートされます。
+interface SortByOptions {
+  field: string;
+  order?: "asc" | "desc" | null;  // デフォルト "asc"
+  center?: DistanceCenter | null;
+}
+
+// index.d.ts では JsDistanceFromOptions としてエクスポートされます。
+interface DistanceFromOptions {
+  field: string;
+  center: DistanceCenter;
+}
+
+// index.d.ts では JsDistanceCenter としてエクスポートされます。
+interface DistanceCenter {
+  lat: number;  // Geo フィールド。度
+  lon: number;
+  // Geo3d フィールドでは、地球の中心からのメートル:
+  // x: number; y: number; z: number;
+}
+```
+
+| キー | 型 | デフォルト | 説明 |
+| :--- | :--- | :--- | :--- |
+| `sortBy.field` | `string` | -- | `center` を渡さない場合は、`_id` か、点でもベクトルでもない stored のフィールド。渡す場合は、stored の Geo か Geo3d のフィールド。 |
+| `sortBy.order` | `string` | `"asc"` | `"asc"`（`center` を渡した場合は近い順）か `"desc"`。 |
+| `sortBy.center` | `DistanceCenter` | -- | 距離を測る基準点。文書に書く形と同じ。 |
+| `distance.field` | `string` | -- | stored の Geo か Geo3d のフィールド。 |
+| `distance.center` | `DistanceCenter` | -- | 返す距離を測る基準点。 |
+
+`sortBy.center` か `distance` を渡すと、各結果は `distance` に距離をメートルで持ちます。複数の点を持つ文書は、最も近い点で測ります。点の無い文書は距離を持たず、並べ替えでは昇順でも降順でも最後になります。両方を渡すと、結果は `distance` で求めた距離を持ちます。距離の測り方と、[`GeoNearestQuery`](#geonearestquery) のほうが向く場合は、[距離によるソート](../concepts/search/lexical_search.md#距離によるソート)を参照してください。
+
+ベクトルのクエリを含む検索は、スコアの順に並ぶので並べ替えられませんが、`distance` は受け付けます。
+
+使えない値は、code `InvalidArg` で reject されます。オブジェクトが受けないキー、ほかの
+`order`、`{ lat, lon }` でも `{ x, y, z }` でもない `center` は、名指しするメッセージに
+なります（`Index.search: sortBy.center must be { lat, lon } for a Geo field or
+{ x, y, z } for a Geo3d field`）。それ以外は、検索を始める前にエンジンが検査し、
+メッセージは `sort_by: ...` か `distance: ...` を含みます。フィールドが存在しないか
+stored でない、点のフィールドなのに `center` が無い、`center` の種類と合わない、
+`center` が範囲の外、`sortBy` をベクトルのクエリと一緒に渡した場合です。
+
+`searchTerm`、`searchVector`、`searchVectorText` は、どちらの引数も取りません。
+代わりに `SearchRequest` を組み立ててください。
+
+```javascript
+const schema = new Schema();
+schema.addTextField("category");
+schema.addIntegerField("opened");
+schema.addGeoField("location");
+const index = await Index.create(null, schema);
+await index.putDocument("ginza", { category: "cafe", opened: 2023, location: { lat: 35.6717, lon: 139.765 } });
+await index.putDocument("ueno", { category: "cafe", opened: 2019, location: { lat: 35.7141, lon: 139.7774 } });
+await index.putDocument("online", { category: "cafe", opened: 2021 });
+await index.putDocument("marunouchi", { category: "cafe", opened: 2015, location: { lat: 35.682, lon: 139.765 } });
+await index.commit();
+
+// 東京駅に近い順。
+const center = { lat: 35.6812, lon: 139.7671 };
+const nearest = { field: "location", center };
+let response = await index.search("category:cafe", 10, 0, null, null, null, null, null, nearest);
+for (const { id, distance } of response.results) console.log(id, distance);
+// marunouchi 209.49688969506573
+// ginza 1073.2472049841074
+// ueno 3774.7006110803723
+// online undefined
+
+// 新しい順。
+const newest = { field: "opened", order: "desc" };
+response = await index.search("category:cafe", 10, 0, null, null, null, null, null, newest);
+console.log(response.results.map((r) => r.id));
+// [ 'ginza', 'online', 'ueno', 'marunouchi' ]
+
+// スコアの順のまま、距離を付ける。
+response = await index.search("category:cafe", 2, 0, null, null, null, null, null, null, nearest);
+console.log(response.results.map((r) => [r.id, r.distance]));
+// [ [ 'ginza', 1073.2472049841074 ], [ 'ueno', 3774.7006110803723 ] ]
+
+// 同じ並べ替えを SearchRequest で指定します。
+const request = new SearchRequest({ queryDsl: "category:cafe", sortBy: nearest });
+console.log((await index.searchWithRequest(request)).results[0].id);
+// marunouchi
+```
+
 ### 総ヒット数
 
 `search` の `trackTotalHits`、`searchBatch` の `trackTotalHits`、`SearchRequestOptions.trackTotalHits`（Issue #1472）は、一致する文書の数をレスポンスの `totalHits` に入れるよう求めます。HTTP gateway の `"track_total_hits"` と同じ値を受けます。
@@ -1276,12 +1371,15 @@ interface SearchResult {
   highlights: Record<string, string[]>; // 要求したフィールドごとのハイライト済みフラグメント
   groupKey?: any;    // groupBy を指定した場合、グループの値
   innerHits: SearchResult[]; // groupBy を指定した場合、グループの残りの hit
+  distance?: number; // distance か、center のある sortBy を指定した場合、距離（メートル）
 }
 ```
 
 `highlights` は `highlight.fields` で指定した各フィールドをハイライト済みフラグメント（最も良いものが先頭）にマッピングします。ハイライトされなかったフィールドはオブジェクトに現れず、`highlight` を要求しなかった場合 `highlights` は `{}` になります。詳細は[ハイライト](#ハイライト)を参照してください。
 
 `groupBy` を指定した場合、`groupKey` は結果のグループが共有する値です（DateTime の値は RFC 3339 の文字列。値を持たない hit では省略されます）。`innerHits` にはグループの残りの hit が順位順に入り、それぞれ同じ `groupKey` を持ち、自身の inner hits は持ちません。グループ化しない検索では、`groupKey` は省略され、`innerHits` は空です。詳細は[検索結果のグループ化](#検索結果のグループ化)を参照してください。
+
+`distance` か、`center` のある `sortBy` を指定した場合、`distance` は文書の最も近い点と基準点との距離（メートル）です。グループの inner hits も持ちます。点の無い文書と、どちらも指定しなかった検索では省略されます。詳細は[並べ替えと距離](#並べ替えと距離)を参照してください。
 
 ---
 

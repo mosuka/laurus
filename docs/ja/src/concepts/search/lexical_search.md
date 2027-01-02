@@ -876,6 +876,17 @@ for hit in engine.search(request).await?.results {
 `doc_values: false` のフィールドでは、代わりに、一致した各ドキュメントの保存された
 内容を読むので、時間がかかります。
 
+Rust API のほか、[gRPC](../../laurus-server/grpc_api.md#sortspec) と
+[HTTP gateway](../../laurus-server/http_gateway.md#距離で並べる検索)、
+[MCP の `search`・`search_batch` ツール](../../laurus-mcp/tools.md#並べ替えの例)、
+[`laurus search --sort-by`](../../laurus-cli/commands.md#search)、
+[Python](../../laurus-python/api_reference.md#sortby)・
+[Node.js](../../laurus-nodejs/api_reference.md#並べ替えと距離)・
+[Ruby](../../laurus-ruby/api_reference.md#sortby)・
+[PHP](../../laurus-php/api_reference.md#sortby)・
+[WASM](../../laurus-wasm/api_reference.md#並べ替えと距離) のバインディングでも
+使えます。
+
 ## Query DSL の使用
 
 プログラマティックにクエリを構築する代わりに、テキストベースの Query DSL を使用できます。

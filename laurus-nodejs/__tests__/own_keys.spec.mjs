@@ -55,6 +55,7 @@ describe("objects read as JSON", () => {
     ]);
     schema.addTextField("body");
     schema.addTextField("body_lm", true, true, true, true, "shingles");
+    schema.addGeoField("location");
     index = await Index.create(null, schema);
     for (const [i, body] of ["search engine", "search index", "nobel prize"].entries()) {
       await index.putDocument(`doc${i}`, { body, body_lm: body });
@@ -64,6 +65,9 @@ describe("objects read as JSON", () => {
 
   const search = (spellCorrection) =>
     index.search("body:serch", 10, 0, undefined, undefined, undefined, undefined, spellCorrection);
+
+  const sorted = (sortBy, distance) =>
+    index.search("body:search", 10, 0, null, null, null, null, null, sortBy, distance);
 
   // Each object: how it is passed, an object it takes (own keys only), and
   // a declared key that is refused for its type if it is read, which the
@@ -112,6 +116,31 @@ describe("objects read as JSON", () => {
       (o) => new SearchRequest({ queryDsl: "body:serch", spellCorrection: o }),
       { field: "body" },
       { numSug: "x" },
+    ],
+    // Issue #2143. Each center takes a 2D point's keys, its own.
+    [
+      "Index.search's sortBy",
+      (o) => sorted(o),
+      { field: "_id" },
+      { order: 1 },
+    ],
+    [
+      "sortBy.center",
+      (o) => sorted({ field: "location", center: o }),
+      { lat: 1, lon: 2 },
+      { x: "x" },
+    ],
+    [
+      "Index.search's distance",
+      (o) => sorted(null, o),
+      { field: "location", center: { lat: 1, lon: 2 } },
+      null,
+    ],
+    [
+      "distance.center",
+      (o) => sorted(null, { field: "location", center: o }),
+      { lat: 1, lon: 2 },
+      { x: "x" },
     ],
     ["addAnalyzer's tokenizer", (o) => new Schema().addAnalyzer("a", o), { type: "regex" }, { gaps: "x" }],
     [

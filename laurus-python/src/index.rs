@@ -15,6 +15,7 @@ use crate::search::{
     PyGroupBy, PyLateInteractionRescore, PySearchResponse, build_request_from_py,
     to_py_search_response, track_total_hits_from_py,
 };
+use crate::sort::{PyDistanceFrom, PySortBy};
 use crate::spell_correction::spell_correction_from_py;
 use crate::suggest::{SuggestOptions, suggest_request, suggest_response_to_dict};
 use laurus::index_dir::IndexDirClaim;
@@ -884,11 +885,21 @@ impl PyIndex {
     ///         on a field that records readings. The
     ///         query must be a DSL string. Ignored when `query` is a
     ///         `SearchRequest`, which carries its own.
+    ///     sort_by: A `SortBy` that orders the results by the value of a
+    ///         field, or by the distance of its points from a center, instead
+    ///         of by score (Issue #2143). It cannot be combined with a vector
+    ///         query. Ignored when `query` is a `SearchRequest`, which
+    ///         carries its own.
+    ///     distance: A `DistanceFrom` that returns with each result the
+    ///         distance in meters of a field's points from a center, whatever
+    ///         the results are ordered by (Issue #2143). Ignored when `query`
+    ///         is a `SearchRequest`, which carries its own.
     ///
     /// Returns:
     ///     A [`SearchResponse`]: `.results` is a list of [`SearchResult`]
     ///     objects with `.id`, `.score`, `.document`, `.highlights`,
-    ///     `.group_key`, `.inner_hits`; `.total_hits` is a [`TotalHits`]
+    ///     `.group_key`, `.inner_hits`, `.distance`; `.total_hits` is a
+    ///     [`TotalHits`]
     ///     when `track_total_hits` asked for one, `None` otherwise; and
     ///     `.spell_correction` is a `SpellCorrectionResult` when
     ///     `spell_correction` asked for one, `None` otherwise.
@@ -901,8 +912,11 @@ impl PyIndex {
     ///     for a key it does not take, and, naming the key, `TypeError`,
     ///     `OverflowError` or `ValueError` for a value it cannot read or
     ///     the engine refuses; `ValueError` from the engine for a query
-    ///     that is not a DSL string.
-    #[pyo3(signature = (query, *, limit=10, offset=0, highlight=None, rescore=None, group_by=None, track_total_hits=None, spell_correction=None))]
+    ///     that is not a DSL string. `ValueError` from the engine for a
+    ///     `sort_by` or a `distance` it cannot use: a `sort_by` beside a
+    ///     vector query, or a field that is unknown, not stored or of another
+    ///     kind.
+    #[pyo3(signature = (query, *, limit=10, offset=0, highlight=None, rescore=None, group_by=None, track_total_hits=None, spell_correction=None, sort_by=None, distance=None))]
     #[allow(clippy::too_many_arguments)]
     pub fn search(
         &self,
@@ -915,6 +929,8 @@ impl PyIndex {
         group_by: Option<PyGroupBy>,
         track_total_hits: Option<&Bound<PyAny>>,
         spell_correction: Option<&Bound<PyAny>>,
+        sort_by: Option<PySortBy>,
+        distance: Option<PyDistanceFrom>,
     ) -> PyResult<PySearchResponse> {
         let spell_correction = spell_correction.map(spell_correction_from_py).transpose()?;
         let request = build_request_from_py(
@@ -927,6 +943,8 @@ impl PyIndex {
             group_by.as_ref(),
             track_total_hits_from_py(track_total_hits)?,
             spell_correction.as_ref(),
+            sort_by.as_ref(),
+            distance.as_ref(),
         )?;
 
         let engine = self.engine()?;
@@ -964,6 +982,10 @@ impl PyIndex {
     ///     spell_correction: Correct the spelling of each query string,
     ///         read as `search`'s (Issue #1960). A `SearchRequest` entry
     ///         uses its own.
+    ///     sort_by: A `SortBy` applied identically to every query in the
+    ///         batch (Issue #2143). A `SearchRequest` entry uses its own.
+    ///     distance: A `DistanceFrom` applied identically to every query in
+    ///         the batch (Issue #2143). A `SearchRequest` entry uses its own.
     ///
     /// Returns:
     ///     A list of [`SearchResponse`] objects: `responses[i]` is the
@@ -980,7 +1002,7 @@ impl PyIndex {
     ///
     /// Issue [#717](https://github.com/mosuka/laurus/issues/717)
     /// Phase 3b of [#648](https://github.com/mosuka/laurus/issues/648).
-    #[pyo3(signature = (queries, *, limit=10, offset=0, highlight=None, group_by=None, track_total_hits=None, spell_correction=None))]
+    #[pyo3(signature = (queries, *, limit=10, offset=0, highlight=None, group_by=None, track_total_hits=None, spell_correction=None, sort_by=None, distance=None))]
     #[allow(clippy::too_many_arguments)]
     pub fn search_batch(
         &self,
@@ -992,6 +1014,8 @@ impl PyIndex {
         group_by: Option<PyGroupBy>,
         track_total_hits: Option<&Bound<PyAny>>,
         spell_correction: Option<&Bound<PyAny>>,
+        sort_by: Option<PySortBy>,
+        distance: Option<PyDistanceFrom>,
     ) -> PyResult<Vec<PySearchResponse>> {
         let track_total_hits = track_total_hits_from_py(track_total_hits)?;
         let spell_correction = spell_correction.map(spell_correction_from_py).transpose()?;
@@ -1016,6 +1040,8 @@ impl PyIndex {
                 group_by.as_ref(),
                 track_total_hits,
                 spell_correction.as_ref(),
+                sort_by.as_ref(),
+                distance.as_ref(),
             )
             .map_err(|e| with_context(py, e, &format!("queries[{index}]")))?;
             requests.push(request);
