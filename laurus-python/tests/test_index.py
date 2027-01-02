@@ -62,6 +62,16 @@ def test_put_and_get_document():
     assert len(docs) == 1
 
 
+def test_decimals_come_back_exactly():
+    """Issue #2156: a number of 16 or 17 digits came back as its neighbor."""
+    prices = [12.968354728526421, 19.070108114860318, -13.953523991325989]
+    idx = laurus.Index()
+    for i, price in enumerate(prices):
+        idx.put_document(str(i), {"price": price})
+    idx.commit()
+    assert [idx.get_documents(str(i))[0]["price"] for i in range(3)] == prices
+
+
 def test_put_replaces_existing(index):
     index.put_document("doc1", {"title": "Updated"})
     index.commit()

@@ -176,6 +176,21 @@ describe("Document CRUD", () => {
     expect(docs).toHaveLength(1);
   });
 
+  // Issue #2156: a number of 16 or 17 digits came back as its neighbor.
+  it("returns decimals exactly", async () => {
+    const prices = [12.968354728526421, 19.070108114860318, -13.953523991325989];
+    const index = await Index.create();
+    for (const [i, price] of prices.entries()) {
+      await index.putDocument(String(i), { price });
+    }
+    await index.commit();
+    const returned = [];
+    for (const i of prices.keys()) {
+      returned.push((await index.getDocuments(String(i)))[0].price);
+    }
+    expect(returned).toEqual(prices);
+  });
+
   it("put replaces existing document", async () => {
     const index = await createTextIndex();
     await index.putDocument("doc1", { title: "Updated" });

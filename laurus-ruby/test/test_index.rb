@@ -107,6 +107,15 @@ class TestIndex < Minitest::Test
     assert_equal 1, docs.length
   end
 
+  # Issue #2156: a number of 16 or 17 digits came back as its neighbor.
+  def test_decimals_come_back_exactly
+    prices = [12.968354728526421, 19.070108114860318, -13.953523991325989]
+    idx = Laurus::Index.new
+    prices.each_with_index { |price, i| idx.put_document(i.to_s, { "price" => price }) }
+    idx.commit
+    assert_equal prices, prices.each_index.map { |i| idx.get_documents(i.to_s).first["price"] }
+  end
+
   def test_put_replaces_existing
     idx = create_index
     idx.put_document("doc1", { "title" => "Updated" })
