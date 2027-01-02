@@ -530,8 +530,8 @@ let rescore = RescoreOptions::late_interaction("body_colbert", query_tokens);
 クエリのベクトルは 1〜1,024 本で、どれもフィールドの次元と一致し、有限値で
 なければなりません。オプションが不正な場合、対象が MultiVector フィールドで
 ない場合、テキストのクエリが空かフィールドにトークン単位の Embedder がない場合、
-フィールドによるソート（`sort_by` に `SortField::Field`）を同時に指定した場合は、
-検索を始める前に `LaurusError::InvalidArgument` で失敗します。フィールドによる
+フィールドか距離によるソート（`SortField::Score` 以外の `sort_by`）を同時に指定した
+場合は、検索を始める前に `LaurusError::InvalidArgument` で失敗します。これらの
 ソートはスコアで並べないため、再採点する対象がないからです。
 
 ### 並び順とスコア

@@ -757,6 +757,7 @@ mod tests {
         SearchResult {
             id: id.to_string(),
             score: 1.0,
+            distance: None,
             document: None,
             highlights,
             group_key: None,

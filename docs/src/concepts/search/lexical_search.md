@@ -783,12 +783,13 @@ Lexical search behavior is controlled via `LexicalSearchOptions` on the `SearchR
 | `min_score` | 0.0 | Minimum score threshold; must be finite. A search rejects a negative boost, so scores are never negative and a negative threshold is the same as `0.0` |
 | `timeout_ms` | None | Search time budget in milliseconds (see note below) |
 | `parallel` | false | Enable parallel search across segments |
-| `sort_by` | `Score` | Sort by relevance score, or by a field (`asc` / `desc`) |
+| `sort_by` | `Score` | Sort by relevance score, by a field (`asc` / `desc`), or [by distance](#sorting-by-distance). A search with a vector part takes only `Score`: any other fails with `InvalidArgument` |
 | `highlight` | None | Fields (and configuration) to highlight in each hit's `SearchResult::highlights`; see [Highlighting](../../laurus/highlighting.md) |
 
-Field-sorted searches (`sort_by: Field { .. }`) always scan every candidate
-document — there is no early termination for field sorts, unlike the
-block-max-driven early termination available for score sorts. This
+Field-sorted searches (`sort_by: Field { .. }`, and `Distance { .. }`)
+always scan every candidate document — there is no early termination for
+field sorts, unlike the block-max-driven early termination available for
+score sorts. This
 guarantees the returned hits are the true top-K by field value rather than
 an early-terminated approximation, and it means a total, when one is asked
 for with `track_total_hits`, is exact below its threshold however many
@@ -858,6 +859,62 @@ let request = SearchRequestBuilder::new()
 ```
 
 `.highlight(fields)` and `.highlight_config(config)` request highlighted fragments per hit — see [Highlighting](../../laurus/highlighting.md).
+
+### Sorting by Distance
+
+`SortField::Distance` sorts the matches of a lexical search by the distance of
+a `Geo` or `Geo3d` field's points from a center (Issue #2143), and each hit
+carries its distance, in meters, in `SearchResult::distance`: every cafe,
+nearest first, with how far it is.
+
+```rust
+use laurus::{GeoPoint, SearchRequestBuilder, SortField, SortOrder};
+
+let tokyo_station = GeoPoint::new(35.6812, 139.7671);
+let request = SearchRequestBuilder::new()
+    .query_dsl("category:cafe")
+    .sort_by(SortField::Distance {
+        field: "location".to_string(),
+        center: tokyo_station.into(),
+        order: SortOrder::Asc, // nearest first
+    })
+    .build();
+for hit in engine.search(request).await?.results {
+    if let Some(meters) = hit.distance {
+        println!("{}: {meters:.0} m", hit.id);
+    }
+}
+```
+
+- The distance of a `Geo` field is the one of `GeoDistanceQuery`, along the
+  ground of a sphere, and its center is a `GeoPoint`. That of a `Geo3d` field
+  is the straight line from a `GeoEcefPoint`.
+- A document with several points is as far as its closest point, in both
+  orders.
+- A document without a point comes last, in both orders, and has no distance.
+- Equally far documents are in the order of their internal ids, in which they
+  were written.
+
+To get the distances without sorting by them, ask for them with
+`.distance("location", tokyo_station)`. Any kind of search takes it, a vector
+or a hybrid one included, and ranks as it does without. With both, the hits
+carry the distance that `.distance` asks for.
+
+The search fails with `InvalidArgument`, before it runs, when the field is not
+a `stored` field of points, or when the center is of the other kind, outside
+the latitudes and longitudes, or not finite. So does a sort by the *value* of a
+`Geo` or `Geo3d` field (`SortField::Field`), as points have no order of their
+own. It used to sort a `Geo` field by latitude.
+
+| To get | Use |
+| :--- | :--- |
+| the nearest `k` matches | [GeoNearestQuery](#geonearestquery), which reads only what is near the center |
+| every match in the order of its distance, page after page, or the farthest first | `SortField::Distance`, which measures every match |
+| the matches within a radius | `GeoDistanceQuery`, with a sort by distance for their order |
+
+The points are read from the field's DocValues, whole by the first such search.
+For a field with `doc_values: false`, each match's stored document is read
+instead, which takes longer.
 
 ## Using the Query DSL
 

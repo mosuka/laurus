@@ -176,8 +176,18 @@ pub(crate) trait NearestSpace {
     fn stored_distance(&self, value: &DataValue) -> Option<f64>;
 }
 
+/// The distance in `space` of the nearest of `points`, the coordinates of one
+/// after those of another, or `None` when there are none.
+pub(crate) fn nearest_distance<S: NearestSpace>(space: &S, points: &[f64]) -> Option<f64> {
+    points
+        .chunks_exact(S::DIMENSIONS)
+        .map(|point| space.distance(point))
+        .min_by(f64::total_cmp)
+}
+
 /// The points of a `Geo` field, latitude and longitude, by their great-circle
 /// distance from a center ([`GeoPoint::distance_to`]).
+#[derive(Debug)]
 pub(crate) struct Sphere {
     /// The point the distances are from.
     pub(crate) center: GeoPoint,
@@ -280,6 +290,7 @@ impl NearestSpace for Sphere {
 
 /// The points of a `Geo3d` field, ECEF coordinates, by their straight-line
 /// distance from a center.
+#[derive(Debug)]
 pub(crate) struct Ecef {
     /// The coordinates the distances are from.
     pub(crate) center: [f64; 3],
@@ -321,8 +332,16 @@ impl NearestSpace for Ecef {
         false
     }
 
-    fn stored_distance(&self, _value: &DataValue) -> Option<f64> {
-        None
+    fn stored_distance(&self, value: &DataValue) -> Option<f64> {
+        let points = match value {
+            DataValue::GeoEcef(point) => std::slice::from_ref(point),
+            DataValue::GeoEcefArray(points) => points.as_slice(),
+            _ => &[],
+        };
+        points
+            .iter()
+            .map(|point| self.distance(&[point.x, point.y, point.z]))
+            .min_by(f64::total_cmp)
     }
 }
 
@@ -481,12 +500,8 @@ impl<S: NearestSpace> NearestSearch<'_, S> {
                 *found = self.nearest_of(matcher, |doc_id| {
                     let mut nearest: Option<f64> = None;
                     values.for_each_live_points(doc_id, |points| {
-                        for point in points.chunks_exact(S::DIMENSIONS) {
-                            let distance = self.space.distance(point);
-                            if nearest.is_none_or(|nearest| distance < nearest) {
-                                nearest = Some(distance);
-                            }
-                        }
+                        let found = nearest_distance(&self.space, points);
+                        nearest = nearest.into_iter().chain(found).min_by(f64::total_cmp);
                     });
                     Ok(nearest)
                 })?;

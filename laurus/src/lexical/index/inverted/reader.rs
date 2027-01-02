@@ -1660,20 +1660,53 @@ impl SegmentReader {
         let Some(tree) = self.get_bkd_tree(field)? else {
             return Ok(true);
         };
-        let Some(column) = self.doc_values_geo_column(field, dims)? else {
+        let Some(column) = self.point_column(field, dims)? else {
             return Ok(false);
         };
         // The raw tree's count, deleted documents' points included, as the
         // column holds deleted documents' values.
         let tree_points = tree.value_range(0).map_or(0, |(_, _, points)| points);
-        values.push(
-            self.info.min_doc_id,
-            self.info.max_doc_id,
-            column,
-            self.deletions(),
-            tree_points,
-        );
+        values.push(column, tree_points);
         Ok(true)
+    }
+
+    /// This segment's compact column of `field`'s points of `dims`
+    /// coordinates, with what tells the documents it holds live; `None` when
+    /// it has no such column ([`Self::doc_values_geo_column`]).
+    fn point_column(
+        &self,
+        field: &str,
+        dims: usize,
+    ) -> Result<Option<crate::lexical::reader::SegmentPointColumn>> {
+        let column = self.doc_values_geo_column(field, dims)?;
+        Ok(
+            column.map(|column| crate::lexical::reader::SegmentPointColumn {
+                min_doc_id: self.info.min_doc_id,
+                max_doc_id: self.info.max_doc_id,
+                column,
+                deleted: self.deletions(),
+            }),
+        )
+    }
+
+    /// Add this segment's share of `field`'s points of `dims` coordinates to
+    /// `columns` (Issue #2143), whether or not its BKD tree indexes the
+    /// field.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the segment's DocValues cannot be read.
+    pub(crate) fn add_point_column(
+        &self,
+        field: &str,
+        dims: usize,
+        columns: &mut crate::lexical::reader::PointColumns,
+    ) -> Result<()> {
+        match self.point_column(field, dims)? {
+            Some(column) => columns.push(column),
+            None => columns.push_without(self.info.min_doc_id, self.info.max_doc_id),
+        }
+        Ok(())
     }
 
     /// Get a DocValues field value for a document.
@@ -4557,6 +4590,20 @@ impl crate::lexical::reader::LexicalIndexReader for InvertedIndexReader {
             }
         }
         Ok(Some(values))
+    }
+
+    fn point_columns(
+        &self,
+        field: &str,
+        dimensions: usize,
+    ) -> Result<Option<crate::lexical::reader::PointColumns>> {
+        self.check_closed()?;
+        let mut columns = crate::lexical::reader::PointColumns::default();
+        for segment_lock in &self.segment_readers {
+            let segment = segment_lock.read().unwrap();
+            segment.add_point_column(field, dimensions, &mut columns)?;
+        }
+        Ok(Some(columns))
     }
 
     fn field_lengths(

@@ -11,7 +11,6 @@
 
 use std::sync::Arc;
 
-use laurus::Document;
 use laurus::lexical::query::Query;
 use laurus::lexical::query::fuzzy::FuzzyQuery;
 use laurus::lexical::query::prefix::PrefixQuery;
@@ -22,6 +21,7 @@ use laurus::lexical::{
 };
 use laurus::storage::Storage;
 use laurus::storage::memory::{MemoryStorage, MemoryStorageConfig};
+use laurus::{DataValue, Document, GeoEcefPoint, GeoPoint, SortOrder};
 
 fn doc(popularity: i64) -> Document {
     Document::builder()
@@ -611,4 +611,57 @@ fn field_sort_with_missing_values_across_segments() {
         vec![4, 2, 1, 3]
     );
     assert_eq!(results.total_hits.unwrap().value, 4);
+}
+
+/// Issue #2143: a lexical store sorts by the distance of a field's points
+/// from a center, over several segments, whose values' own order, the
+/// latitude, would rule out some of them; the document without a point is
+/// last either way. A field that no document has leaves the order of the ids.
+#[test]
+fn a_store_sorts_by_distance_across_segments() {
+    let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
+    let config = LexicalIndexConfig::builder().max_segments(1000).build();
+    let store = LexicalStore::new(storage, config).unwrap();
+    // From (0, 0), a longitude is nearer than a larger latitude.
+    let places = [(1.0, 50.0), (2.0, 60.0), (30.0, 0.0), (40.0, 0.0)];
+    for (doc_id, (lat, lon)) in (1..).zip(places) {
+        let place = Document::builder()
+            .add_text("body", "alpha")
+            .add_geo("loc", lat, lon)
+            .add_field("pos", DataValue::GeoEcef(GeoEcefPoint::new(lat, lon, 0.0)))
+            .build();
+        store.upsert_document(doc_id, place).unwrap();
+        if doc_id % 2 == 0 {
+            store.commit().unwrap();
+        }
+    }
+    let nowhere = Document::builder().add_text("body", "alpha").build();
+    store.upsert_document(5, nowhere).unwrap();
+    store.commit().unwrap();
+
+    let sorted = |limit: usize, sort: &dyn Fn(LexicalSearchRequest) -> LexicalSearchRequest| {
+        let query: Box<dyn Query> = Box::new(TermQuery::new("body", "alpha"));
+        let results = store.search(sort(LexicalSearchRequest::new(query).limit(limit)));
+        let ids: Vec<u64> = results.unwrap().hits.iter().map(|hit| hit.doc_id).collect();
+        ids
+    };
+    let origin = GeoPoint::new(0.0, 0.0);
+    let center = GeoEcefPoint::new(0.0, 0.0, 0.0);
+    for limit in [1, 2, 5] {
+        for (order, nearest_first) in [(SortOrder::Asc, true), (SortOrder::Desc, false)] {
+            let mut want = [3, 4, 1, 2, 5];
+            if !nearest_first {
+                want[..4].reverse();
+            }
+            let want = &want[..limit];
+            let got = sorted(limit, &|r| r.sort_by_distance("loc", origin, order));
+            assert_eq!(got, want, "loc, {order:?}, {limit}");
+            let got = sorted(limit, &|r| r.sort_by_distance("pos", center, order));
+            assert_eq!(got, want, "pos, {order:?}, {limit}");
+        }
+        let got = sorted(limit, &|r| {
+            r.sort_by_distance("missing", origin, SortOrder::Desc)
+        });
+        assert_eq!(got, &[1, 2, 3, 4, 5][..limit], "missing, {limit}");
+    }
 }

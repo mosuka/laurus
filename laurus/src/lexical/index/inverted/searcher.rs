@@ -23,8 +23,8 @@ use crate::lexical::query::Query;
 use crate::lexical::query::boolean::{BooleanQuery, Occur};
 use crate::lexical::query::clause_sum::ClauseSumScorer;
 use crate::lexical::query::collector::{
-    Collector, CountCollector, FieldHit, FieldTopK, SharedFloor, TopDocsCollector,
-    TopFieldCollector,
+    Collector, CountCollector, FieldHit, FieldTopK, SharedFloor, SortKey, SortSpec,
+    TopDocsCollector, TopFieldCollector,
 };
 use crate::lexical::query::matcher::Matcher;
 use crate::lexical::query::nearest::{DocsQuery, NearestScope};
@@ -34,7 +34,7 @@ use crate::lexical::query::term::TermQuery;
 use crate::lexical::query::{LexicalSearchResults, SearchHit};
 use crate::lexical::reader::LexicalIndexReader;
 use crate::lexical::search::searcher::{
-    LexicalSearchParams, LexicalSearchQuery, LexicalSearchRequest, SortField, SortOrder, TotalHits,
+    LexicalSearchParams, LexicalSearchQuery, LexicalSearchRequest, TotalHits,
 };
 
 /// Default capacity (entries) of the per-searcher parsed-DSL query cache
@@ -737,8 +737,7 @@ struct FieldSortJobs {
     query: Box<dyn Query>,
     views: SegmentViews,
     segments: Vec<Arc<std::sync::RwLock<SegmentReader>>>,
-    field_name: String,
-    ascending: bool,
+    sort: SortSpec,
     /// The hits each segment returns at most.
     limit: usize,
     min_score: f32,
@@ -767,11 +766,10 @@ impl FieldSortJobs {
         let view: Arc<dyn LexicalIndexReader> =
             Arc::new(self.views.view(position, &self.segments[position]));
         let searcher = InvertedIndexSearcher::from_arc(view);
-        let collector = TopFieldCollector::with_min_score(
+        let collector = TopFieldCollector::sorted_by(
             self.limit,
             self.min_score,
-            self.field_name.clone(),
-            self.ascending,
+            &self.sort,
             searcher.reader.as_ref(),
         );
         let collected = searcher.search_with_collector_deadline(
@@ -802,7 +800,7 @@ impl fanout::SegmentJobs for FieldSortJobs {
     fn search(&self, segment: usize, part: &mut FieldSortPart) -> Result<()> {
         let position = self.to_search[segment];
         if let Some((ranges, floor)) = &self.prune
-            && !segment_can_contribute(ranges[position], *floor, self.ascending)
+            && !segment_can_contribute(ranges[position], *floor, self.sort.order.ascending)
         {
             // Cannot reach the top-K: count the matches so `total_hits` stays
             // exact, and skip the rest.
@@ -1165,7 +1163,7 @@ impl InvertedIndexSearcher {
             .is_some_and(|r| r.segment_count() >= 2)
     }
 
-    /// Search sorted by a field: through [`Self::search_field_sorted_fanout`]
+    /// Search sorted by a field, or by a distance: through [`Self::search_field_sorted_fanout`]
     /// when the reader has two or more segments and the query matches by
     /// segment, and with a [`TopFieldCollector`] on the whole reader
     /// otherwise. A query that does not match by segment, such as the
@@ -1177,8 +1175,7 @@ impl InvertedIndexSearcher {
     /// * `query` - The query to execute. It is rewritten here against the
     ///   reader, so that [`Query::matches_by_segment`] is asked of the
     ///   rewritten query.
-    /// * `field_name` - The sort field.
-    /// * `ascending` - Sort direction.
+    /// * `sort` - What to sort by, and in which order.
     /// * `params` - The search parameters: the limit, the minimum score and
     ///   whether a `BooleanQuery` may run its clauses in parallel.
     /// * `deadline` - Optional cooperative deadline.
@@ -1189,8 +1186,7 @@ impl InvertedIndexSearcher {
     fn search_field_sorted(
         &self,
         query: Box<dyn Query>,
-        field_name: &str,
-        ascending: bool,
+        sort: &SortSpec,
         params: &LexicalSearchParams,
         deadline: Option<&Interrupt>,
     ) -> Result<(Vec<SearchHit>, u64)> {
@@ -1202,23 +1198,21 @@ impl InvertedIndexSearcher {
                 parallel: false,
                 ..params.clone()
             };
-            return self.search_field_sorted(query, field_name, ascending, &params, Some(&bounded));
+            return self.search_field_sorted(query, sort, &params, Some(&bounded));
         }
         if self.has_several_segments() && query.matches_by_segment() {
             return self.search_field_sorted_fanout(
                 query,
-                field_name,
-                ascending,
+                sort,
                 params.limit,
                 params.min_score,
                 deadline,
             );
         }
-        let collector = TopFieldCollector::with_min_score(
+        let collector = TopFieldCollector::sorted_by(
             params.limit,
             params.min_score,
-            field_name.to_string(),
-            ascending,
+            sort,
             self.reader.as_ref(),
         );
         let collected =
@@ -1255,8 +1249,7 @@ impl InvertedIndexSearcher {
     ///
     /// * `query` - The query to execute on each segment, already rewritten
     ///   against the top-level reader.
-    /// * `field_name` - The sort field.
-    /// * `ascending` - Sort direction.
+    /// * `sort` - What to sort by, and in which order.
     /// * `limit` - Global top-K (also the per-segment K, so the merge
     ///   can pick any combination of per-segment hits).
     /// * `min_score` - Minimum score threshold, applied per segment.
@@ -1269,8 +1262,7 @@ impl InvertedIndexSearcher {
     fn search_field_sorted_fanout(
         &self,
         query: Box<dyn Query>,
-        field_name: &str,
-        ascending: bool,
+        sort: &SortSpec,
         limit: usize,
         min_score: f32,
         deadline: Option<&Interrupt>,
@@ -1297,21 +1289,26 @@ impl InvertedIndexSearcher {
         let views = SegmentViews::for_query(&self.reader, query.as_ref())?;
         let segments = inverted_reader.segment_readers().to_vec();
 
+        let ascending = sort.order.ascending;
+
         // Pruning needs an exact match count from the pruned segments to
         // keep `total_hits` true, and a matcher-only walk can only
-        // deliver that when no score threshold applies.
-        let eligible = min_score <= 0.0 && segments.len() > 1;
+        // deliver that when no score threshold applies. The ranges are of
+        // the field's values, which say nothing of a distance (Issue #2143).
+        let pruned_by = match &sort.key {
+            SortKey::Field(name) if min_score <= 0.0 && segments.len() > 1 => Some(name),
+            _ => None,
+        };
 
         // Per-segment sort-field ranges, read from the BKD headers in
         // O(1) each (#944). A segment whose best possible key cannot
         // beat the running K-th best only needs its matches counted.
-        let ranges: Vec<Option<SegmentSortRange>> = if eligible {
-            segments
+        let ranges: Vec<Option<SegmentSortRange>> = match pruned_by {
+            Some(field_name) => segments
                 .iter()
                 .map(|seg| segment_sort_range(seg, field_name))
-                .collect()
-        } else {
-            Vec::new()
+                .collect(),
+            None => Vec::new(),
         };
 
         // Collect one segment fully first so later ones have a floor to
@@ -1324,18 +1321,13 @@ impl InvertedIndexSearcher {
         // segment, so it is only worth doing when the ranges actually
         // permit pruning. Otherwise every segment stays in the single
         // parallel wave below, which is exactly the unpruned path.
-        let lead = if eligible {
-            best_segment_index(&ranges, ascending)
-                .filter(|&idx| pruning_is_possible(&ranges, idx, ascending))
-        } else {
-            None
-        };
+        let lead = best_segment_index(&ranges, ascending)
+            .filter(|&idx| pruning_is_possible(&ranges, idx, ascending));
         let mut jobs = FieldSortJobs {
             query,
             views,
             segments,
-            field_name: field_name.to_string(),
-            ascending,
+            sort: sort.clone(),
             limit,
             min_score,
             interrupt: deadline.cloned(),
@@ -1368,7 +1360,7 @@ impl InvertedIndexSearcher {
         // DocValues or stored-document reads (#1127). Same comparator +
         // doc-id tie-break as the single-pass path. `min_score` was
         // already applied per segment.
-        let mut merged = FieldTopK::new(limit, ascending);
+        let mut merged = FieldTopK::new(limit, sort);
         let mut total_hits = 0u64;
         for part in parts.into_iter().chain(lead_part) {
             total_hits += part.counted;
@@ -1648,15 +1640,9 @@ impl InvertedIndexSearcher {
         let threshold = params.track_total_hits.threshold();
 
         // Create collector based on sort type
-        let (mut hits, counted) = match &params.sort_by {
-            SortField::Field { name, order } => self.search_field_sorted(
-                query.clone_box(),
-                name,
-                matches!(order, SortOrder::Asc),
-                params,
-                Some(deadline),
-            )?,
-            SortField::Score => {
+        let (mut hits, counted) = match SortSpec::of(&params.sort_by) {
+            Some(sort) => self.search_field_sorted(query, &sort, params, Some(deadline))?,
+            None => {
                 // Use TopDocsCollector for score-based sorting
                 let collector = TopDocsCollector::with_min_score(params.limit, params.min_score)
                     .with_total_hits_threshold(threshold);
@@ -1770,15 +1756,10 @@ impl InvertedIndexSearcher {
             self.search_with_timeout_internal(query, &request.params, &interrupt)
         } else {
             // Check if we should use field-based sorting during collection
-            match &request.params.sort_by {
-                SortField::Field { name, order } => {
-                    let (mut hits, counted) = self.search_field_sorted(
-                        query.clone_box(),
-                        name,
-                        matches!(order, SortOrder::Asc),
-                        &request.params,
-                        None,
-                    )?;
+            match SortSpec::of(&request.params.sort_by) {
+                Some(sort) => {
+                    let (mut hits, counted) =
+                        self.search_field_sorted(query, &sort, &request.params, None)?;
 
                     // Load documents if requested
                     if request.params.load_documents {
@@ -1798,7 +1779,7 @@ impl InvertedIndexSearcher {
                         max_score,
                     })
                 }
-                SortField::Score => {
+                None => {
                     // Use TopDocsCollector for score-based sorting
                     let collector = TopDocsCollector::with_min_score(
                         request.params.limit,
@@ -2736,7 +2717,12 @@ mod tests {
             let sortable = sortable_searcher();
             let params = LexicalSearchRequest::new(wildcard()).limit(10).params;
             let (hits, counted) = sortable
-                .search_field_sorted(wildcard(), "n", true, &params, Some(&own))
+                .search_field_sorted(
+                    wildcard(),
+                    &SortSpec::of_field("n", true),
+                    &params,
+                    Some(&own),
+                )
                 .unwrap();
             assert_eq!((hits.len(), counted), (10, 600));
         });
@@ -7027,8 +7013,9 @@ mod tests {
                     let limit = [1, 7, 45][round / 4 % 3];
                     let label = format!("{threads} threads, {field} {ascending}, top {limit}");
                     let params = LexicalSearchRequest::new(query()).limit(limit).params;
+                    let sort = SortSpec::of_field(field, ascending);
                     let (hits, counted) = searcher
-                        .search_field_sorted(query(), field, ascending, &params, None)
+                        .search_field_sorted(query(), &sort, &params, None)
                         .unwrap();
                     let ids: Vec<u64> = hits.iter().map(|hit| hit.doc_id).collect();
                     assert_eq!(ids, sorted(field, ascending, limit), "{label}");
@@ -7077,7 +7064,7 @@ mod tests {
         let query = || Box::new(TermQuery::new("body", "beta")) as Box<dyn Query>;
         let params = LexicalSearchRequest::new(query()).limit(4).params;
         let (hits, counted) = searcher
-            .search_field_sorted(query(), "n", true, &params, None)
+            .search_field_sorted(query(), &SortSpec::of_field("n", true), &params, None)
             .unwrap();
         let ids: Vec<u64> = hits.iter().map(|hit| hit.doc_id).collect();
         assert_eq!(ids, [0, 8, 1, 9], "the keys 0, 5, 10 and 15");
@@ -7089,8 +7076,12 @@ mod tests {
             let flag = CancelFlag::new();
             let armed = test_hooks::arm(&flag, Some(Site::Count));
             let interrupt = Interrupt::never().cancelled_by(&flag);
-            let found =
-                searcher.search_field_sorted(query(), field, true, &params, Some(&interrupt));
+            let found = searcher.search_field_sorted(
+                query(),
+                &SortSpec::of_field(field, true),
+                &params,
+                Some(&interrupt),
+            );
             assert_eq!(found.is_err(), ruled_out, "{field}");
             assert_eq!(armed.stops().contains(&Site::Count), ruled_out, "{field}");
         }

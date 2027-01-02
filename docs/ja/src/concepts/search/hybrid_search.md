@@ -141,9 +141,10 @@ let fusion = FusionAlgorithm::WeightedSum {
 | `offset` | `usize` | 0 | スキップする結果の数（ページネーション用） |
 | `fusion_algorithm` | `Option<FusionAlgorithm>` | None（ハイブリッド時は `RRF { k: 60.0 }` を使用） | Lexical と Vector の結果をマージする方法 |
 | `filter_query` | `Option<Box<dyn Query>>` | None | Lexical クエリによるプレフィルター（Lexical と Vector の両方の結果を制限） |
-| `lexical_options` | `LexicalSearchOptions` | デフォルト | Lexical 検索の動作パラメータ |
+| `lexical_options` | `LexicalSearchOptions` | デフォルト | Lexical 検索の動作パラメータ。ハイブリッド検索の結果はスコアの順なので、`Score` 以外の `sort_by` は `InvalidArgument` で失敗する |
 | `vector_options` | `VectorSearchOptions` | デフォルト | Vector 検索の動作パラメータ |
 | `rescore` | `Option<RescoreOptions>` | None | フュージョン後の上位候補を late interaction で並べ替える（[フュージョン結果の再採点](#フュージョン結果の再採点rescore)を参照） |
+| `distance` | `Option<DistanceFrom>` | None | 各結果の、ある点からの距離を返す（[距離によるソート](lexical_search.md#距離によるソート)を参照） |
 
 ## SearchResult
 
@@ -153,6 +154,7 @@ let fusion = FusionAlgorithm::WeightedSum {
 | :--- | :--- | :--- |
 | `id` | `String` | 外部ドキュメント ID |
 | `score` | `f32` | フュージョン後の関連性スコア。再採点した結果では late interaction のスコア |
+| `distance` | `Option<f64>` | `distance` で要求した場合の距離（メートル） |
 | `document` | `Option<Document>` | ドキュメントの全内容（ロードされた場合） |
 | `highlights` | `HashMap<String, Vec<String>>` | `lexical_options.highlight` で要求した場合のハイライト済みフラグメント |
 

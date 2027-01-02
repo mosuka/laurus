@@ -4,7 +4,7 @@ use super::spell_correction::{SpellCorrection, SpellCorrectionResult};
 use crate::error::{LaurusError, Result};
 use crate::lexical::query::Query;
 use crate::lexical::search::features::highlight::HighlightConfig;
-use crate::lexical::search::searcher::{LexicalSearchQuery, SortField};
+use crate::lexical::search::searcher::{DistanceCenter, LexicalSearchQuery, SortField};
 pub use crate::lexical::search::searcher::{TotalHits, TrackTotalHits};
 // Re-export VectorSearchQuery so engine.rs and query.rs can refer to it
 // via `self::search::VectorSearchQuery` without reaching into vector internals.
@@ -172,8 +172,15 @@ pub struct LexicalSearchOptions {
     /// on multi-core systems. Defaults to `false`.
     pub parallel: bool,
 
-    /// Sort results by field value or by relevance score.
-    /// Defaults to [`SortField::Score`].
+    /// Sort results by relevance score, by a field's value or by the
+    /// distance of a field's points from a center (Issue #2143). Defaults to
+    /// [`SortField::Score`].
+    ///
+    /// [`Engine::search`](super::Engine::search) rejects a sort with
+    /// `InvalidArgument` in a search with a vector part, vector only or
+    /// hybrid, whose results are ordered by score; and a sort by the value
+    /// of a `Geo` or a `Geo3d` field, whose points are sorted by
+    /// [`SortField::Distance`].
     pub sort_by: SortField,
 
     /// Search-result highlighting. `None` (the default) leaves
@@ -512,6 +519,41 @@ impl GroupBy {
     }
 }
 
+// ── DistanceFrom ─────────────────────────────────────────────────────────────
+
+/// What the distance of each hit is measured from (Issue #2143), set on
+/// [`SearchRequest::distance`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct DistanceFrom {
+    /// The field whose points are measured: a stored `Geo` or `Geo3d` field.
+    pub field: String,
+    /// The point the distances are from, of the field's kind: a latitude and
+    /// a longitude in range, or finite ECEF coordinates.
+    pub center: DistanceCenter,
+}
+
+impl DistanceFrom {
+    /// The distance of `field`'s points from `center`.
+    ///
+    /// # Arguments
+    ///
+    /// * `field` - A stored `Geo` or `Geo3d` field.
+    /// * `center` - The point the distances are from, of the field's kind.
+    pub fn new(field: impl Into<String>, center: impl Into<DistanceCenter>) -> Self {
+        DistanceFrom {
+            field: field.into(),
+            center: center.into(),
+        }
+    }
+
+    /// The distance of `document`, or `None` when it has no point of the
+    /// field.
+    pub(crate) fn of(&self, document: &crate::data::Document) -> Option<f64> {
+        let value = document.get_field(&self.field)?;
+        self.center.distance_to(value)
+    }
+}
+
 // ── SearchRequest ────────────────────────────────────────────────────────────
 
 /// Unified search request combining query specification with pagination,
@@ -568,6 +610,13 @@ pub struct SearchRequest {
     /// [`GroupBy`]). When set, [`limit`](Self::limit) and
     /// [`offset`](Self::offset) count groups.
     pub group_by: Option<GroupBy>,
+
+    /// The distance to return with each hit, in
+    /// [`SearchResult::distance`] (Issue #2143), for any kind of search.
+    /// `None`, the default, returns that of the
+    /// [`sort_by`](LexicalSearchOptions::sort_by) when it sorts by distance,
+    /// and no distance otherwise.
+    pub distance: Option<DistanceFrom>,
 
     /// How many matches to count for [`SearchResponse::total_hits`]
     /// (Issue #1472). Defaults to [`TrackTotalHits::Disabled`], which
@@ -705,6 +754,7 @@ impl Clone for SearchRequest {
             vector_options: self.vector_options.clone(),
             rescore: self.rescore.clone(),
             group_by: self.group_by.clone(),
+            distance: self.distance.clone(),
             track_total_hits: self.track_total_hits,
             spell_correction: self.spell_correction.clone(),
             allow_partial_results: self.allow_partial_results,
@@ -724,6 +774,7 @@ impl Default for SearchRequest {
             vector_options: VectorSearchOptions::default(),
             rescore: None,
             group_by: None,
+            distance: None,
             track_total_hits: TrackTotalHits::Disabled,
             spell_correction: None,
             allow_partial_results: false,
@@ -760,6 +811,7 @@ pub struct SearchRequestBuilder {
     vector_options: VectorSearchOptions,
     rescore: Option<RescoreOptions>,
     group_by: Option<GroupBy>,
+    distance: Option<DistanceFrom>,
     track_total_hits: TrackTotalHits,
     spell_correction: Option<SpellCorrection>,
     allow_partial_results: bool,
@@ -786,6 +838,7 @@ impl SearchRequestBuilder {
             vector_options: VectorSearchOptions::default(),
             rescore: None,
             group_by: None,
+            distance: None,
             track_total_hits: TrackTotalHits::Disabled,
             spell_correction: None,
             allow_partial_results: false,
@@ -886,9 +939,24 @@ impl SearchRequestBuilder {
         self
     }
 
-    /// Set the sort order for lexical search results.
+    /// Set the sort order for lexical search results (see
+    /// [`LexicalSearchOptions::sort_by`]).
     pub fn sort_by(mut self, sort_by: SortField) -> Self {
         self.lexical_options.sort_by = sort_by;
+        self
+    }
+
+    /// Return with each hit the distance of `field`'s points from `center`
+    /// (see [`SearchRequest::distance`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `field` - A stored `Geo` or `Geo3d` field.
+    /// * `center` - The point the distances are from: a
+    ///   [`GeoPoint`](crate::data::GeoPoint) for a `Geo` field, a
+    ///   [`GeoEcefPoint`](crate::data::GeoEcefPoint) for a `Geo3d` one.
+    pub fn distance(mut self, field: impl Into<String>, center: impl Into<DistanceCenter>) -> Self {
+        self.distance = Some(DistanceFrom::new(field, center));
         self
     }
 
@@ -1045,6 +1113,7 @@ impl SearchRequestBuilder {
             vector_options: self.vector_options,
             rescore: self.rescore,
             group_by: self.group_by,
+            distance: self.distance,
             track_total_hits: self.track_total_hits,
             spell_correction: self.spell_correction,
             allow_partial_results: self.allow_partial_results,
@@ -1130,6 +1199,13 @@ pub struct SearchResult {
     ///   score. A candidate the rescorer did not score (beyond the window,
     ///   or with no token vectors) keeps its first-stage score.
     pub score: f32,
+    /// The distance, in meters, of the closest of the document's points from
+    /// the center that the request measures from: that of
+    /// [`distance`](SearchRequest::distance), or else of a
+    /// [`sort_by`](LexicalSearchOptions::sort_by) by distance (Issue #2143).
+    /// `None` when the request has neither, and for a document without a
+    /// point.
+    pub distance: Option<f64>,
     /// The stored fields of the document, or `None` if the document store
     /// has no document for the hit. A document deleted or merged away
     /// between scoring and retrieval is still read (Issue #1798), so `None`

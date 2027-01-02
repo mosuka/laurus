@@ -583,8 +583,8 @@ dimension and with finite values. The request fails with
 `LaurusError::InvalidArgument` before any search runs when the options are
 invalid, when the field is not a multi-vector field, when a text query is
 blank or the field has no token-level embedder, or when the request also
-sorts by a field (`sort_by` with `SortField::Field`): a field sort does not
-rank by score, so there is nothing to rescore.
+sorts by a field or by a distance (a `sort_by` other than `SortField::Score`):
+such a sort does not rank by score, so there is nothing to rescore.
 
 ### Ordering and Scores
 

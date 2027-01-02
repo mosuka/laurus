@@ -368,6 +368,7 @@ no-op です。
 | `vector_options` | `VectorSearchOptions` | デフォルト | Vector検索の動作パラメータ（スコアモード等） |
 | `rescore` | `Option<RescoreOptions>` | None | 1段目の上位候補を並べ替える再採点（[late interaction による再採点](../concepts/search/vector_search.md#late-interaction-による再採点rescore)） |
 | `group_by` | `Option<GroupBy>` | None | 順位付けした hit のフィールド値によるグループ化。指定すると `limit` と `offset` はグループの数を数える（[検索結果のグループ化](../concepts/search/result_grouping.md)） |
+| `distance` | `Option<DistanceFrom>` | None | 各 hit の、ある点からの距離をメートルで返す。どの種類の検索でも使える。`None` なら、距離で並べる `sort_by` の距離を返す（[距離によるソート](../concepts/search/lexical_search.md#距離によるソート)参照） |
 | `track_total_hits` | `TrackTotalHits` | `Disabled` | `SearchResponse::total_hits` のために一致をいくつまで数えるか。`Disabled`（数えない）、`UpTo(n)`、`Exact`（[総ヒット数](#総ヒット数)参照） |
 | `allow_partial_results` | `bool` | `false` | 時間の上限に達したとき、失敗する代わりに集めた hit を `partial` の印付きで返す（[部分の結果](#部分の結果)参照） |
 
@@ -421,7 +422,7 @@ if let Some(total) = response.total_hits {
 | `min_score` | `f32` | 0.0 | 最小スコアしきい値。有限でなければならない。検索は負のブーストを拒否するので、lexical スコアは負にならず、負のしきい値は `0.0` と同じ |
 | `timeout_ms` | `Option<u64>` | None | lexical の検索の時間の上限（ミリ秒）。超えると `DeadlineExceeded` で失敗する。部分の結果を求めた検索は、集めたものを返す（[部分の結果](#部分の結果) を参照）。multi-term のクエリを展開する、field の語をたどる繰り返しにも効く |
 | `parallel` | `bool` | false | セグメント検索を並列実行するか |
-| `sort_by` | `SortField` | `Score` | Lexical結果のソート順 |
+| `sort_by` | `SortField` | `Score` | Lexical結果のソート順。`Score`、フィールドの値（`Field`）、距離（`Distance`）のどれか（[距離によるソート](../concepts/search/lexical_search.md#距離によるソート)参照）。Vector の部分がある検索はスコアの順なので、`Score` 以外は `InvalidArgument` で失敗する |
 | `highlight` | `Option<HighlightOptions>` | None | 検索結果ハイライトの対象フィールドと設定。`None` の場合、各ヒットの `SearchResult::highlights` は空のまま。`SearchRequestBuilder::highlight` / `.highlight_config` で設定する（[ハイライト](./highlighting.md)参照）。Vector-onlyのリクエストでは無視される |
 
 ## FusionAlgorithm

@@ -861,8 +861,8 @@ pub struct GeoOption {
     pub multi_valued: bool,
 
     /// Whether this field's value is also copied into DocValues, the
-    /// column-oriented store `SortField::Field`, faceting, and
-    /// aggregations read from (Issue #1047).
+    /// column-oriented store `SortField::Distance`, geo queries, faceting,
+    /// and aggregations read from (Issue #1047).
     ///
     /// Effective rule: a DocValues column is written only when `stored
     /// && doc_values` are both `true`; `doc_values: true` with `stored:
@@ -925,8 +925,8 @@ pub struct Geo3dOption {
     pub multi_valued: bool,
 
     /// Whether this field's value is also copied into DocValues, the
-    /// column-oriented store `SortField::Field`, faceting, and
-    /// aggregations read from (Issue #1047).
+    /// column-oriented store `SortField::Distance`, geo queries, faceting,
+    /// and aggregations read from (Issue #1047).
     ///
     /// Effective rule: a DocValues column is written only when `stored
     /// && doc_values` are both `true`; `doc_values: true` with `stored:

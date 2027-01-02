@@ -6,6 +6,7 @@ use std::sync::Arc;
 use roaring::RoaringTreemap;
 use serde::{Deserialize, Serialize};
 
+use crate::data::{GeoEcefPoint, GeoPoint};
 use crate::error::Result;
 use crate::lexical::core::field::FieldValue;
 use crate::lexical::query::{LexicalSearchResults, Query};
@@ -23,17 +24,63 @@ pub enum SortOrder {
     Desc,
 }
 
-/// Field to sort search results by.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+/// The point that distances are measured from (Issue #2143), of the kind of
+/// the field whose points are measured.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DistanceCenter {
+    /// For a `Geo` field: a latitude and a longitude. The distance is the
+    /// great-circle distance on a sphere ([`GeoPoint::distance_to`]).
+    Geo(GeoPoint),
+    /// For a `Geo3d` field: ECEF coordinates. The distance is the
+    /// straight-line distance.
+    Geo3d(GeoEcefPoint),
+}
+
+impl From<GeoPoint> for DistanceCenter {
+    fn from(center: GeoPoint) -> Self {
+        DistanceCenter::Geo(center)
+    }
+}
+
+impl From<GeoEcefPoint> for DistanceCenter {
+    fn from(center: GeoEcefPoint) -> Self {
+        DistanceCenter::Geo3d(center)
+    }
+}
+
+/// What to sort search results by.
+#[derive(Debug, Clone, PartialEq, Default)]
 pub enum SortField {
     /// Sort by relevance score (default).
     #[default]
     Score,
     /// Sort by a document field value.
     Field {
-        /// Field name to sort by.
+        /// Field name to sort by. Through `Engine::search`, a `Geo` or a
+        /// `Geo3d` field fails the search with `InvalidArgument` (Issue
+        /// #2143): points have no order of their own, so they are sorted by
+        /// [`Distance`](Self::Distance).
         name: String,
         /// Sort order.
+        order: SortOrder,
+    },
+    /// Sort by the distance of a field's points from a center (Issue #2143).
+    ///
+    /// A document with several points counts with its closest one, in both
+    /// orders. A document without a point comes last, in both orders. At the
+    /// same distance, the smaller document id comes first.
+    ///
+    /// The distance of every match is measured. For the nearest few
+    /// documents only, a nearest query
+    /// ([`GeoNearestQuery`](crate::lexical::query::GeoNearestQuery),
+    /// [`Geo3dNearestQuery`](crate::lexical::query::Geo3dNearestQuery))
+    /// reads far fewer of them.
+    Distance {
+        /// The `Geo` or `Geo3d` field whose points are measured.
+        field: String,
+        /// The point the distances are from.
+        center: DistanceCenter,
+        /// Sort order: nearest first for [`SortOrder::Asc`].
         order: SortOrder,
     },
 }
@@ -150,7 +197,7 @@ pub struct LexicalSearchParams {
     pub timeout_ms: Option<u64>,
     /// Enable parallel search for better performance on multi-core systems.
     pub parallel: bool,
-    /// Sort results by field or score.
+    /// Sort results by score, by a field or by a distance.
     pub sort_by: SortField,
     /// How many matches to count for the total (Issue #1472). The default,
     /// [`TrackTotalHits::Disabled`], reports no total.
@@ -339,6 +386,28 @@ impl LexicalSearchRequest {
         self.params.sort_by = SortField::Field {
             name: field.to_string(),
             order: SortOrder::Desc,
+        };
+        self
+    }
+
+    /// Sort results by the distance of `field`'s points from `center`
+    /// (Issue #2143). See [`SortField::Distance`].
+    ///
+    /// # Arguments
+    ///
+    /// * `field` - A `Geo` or a `Geo3d` field.
+    /// * `center` - The point the distances are from, of the field's kind.
+    /// * `order` - [`SortOrder::Asc`] for the nearest first.
+    pub fn sort_by_distance(
+        mut self,
+        field: &str,
+        center: impl Into<DistanceCenter>,
+        order: SortOrder,
+    ) -> Self {
+        self.params.sort_by = SortField::Distance {
+            field: field.to_string(),
+            center: center.into(),
+            order,
         };
         self
     }

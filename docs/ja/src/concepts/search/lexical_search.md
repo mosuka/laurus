@@ -757,10 +757,10 @@ Lexical 検索の動作パラメータは `SearchRequestBuilder` のメソッド
 | `min_score` | 0.0 | 最小スコア閾値。有限でなければならない。検索は負のブーストを拒否するので、スコアは負にならず、負の閾値は `0.0` と同じ |
 | `timeout_ms` | None | 検索の時間予算（ミリ秒、下記の注記を参照） |
 | `parallel` | false | セグメント間の並列検索を有効にする |
-| `sort_by` | `Score` | 関連性スコアでソート、またはフィールドでソート（`asc` / `desc`） |
+| `sort_by` | `Score` | 関連性スコア、フィールド（`asc` / `desc`）、または[距離](#距離によるソート)でソート。Vector の部分がある検索で使えるのは `Score` だけで、ほかは `InvalidArgument` で失敗する |
 | `highlight` | None | 各ヒットの `SearchResult::highlights` に含めるフィールドと設定（[ハイライト](../../laurus/highlighting.md)参照） |
 
-フィールドソート検索（`sort_by: Field { .. }`）は常に全候補ドキュメントを走査します。
+フィールドソート検索（`sort_by: Field { .. }` と `Distance { .. }`）は常に全候補ドキュメントを走査します。
 スコアソートで利用可能な block-max ベースの早期終了とは異なり、フィールドソートには早期終了が
 ありません。これにより返るヒットは早期終了による近似ではなく真の top-K であることが保証され、
 `track_total_hits` で総数を求めたときは、セグメントがいくつあっても上限より下の総数が正確になります。
@@ -822,6 +822,59 @@ let request = SearchRequestBuilder::new()
 ```
 
 `.highlight(fields)` と `.highlight_config(config)` は各ヒットのハイライト済みフラグメントを要求します。詳細は[ハイライト](../../laurus/highlighting.md)を参照してください。
+
+### 距離によるソート
+
+`SortField::Distance` は、lexical 検索で一致したドキュメントを、`Geo` か `Geo3d` の
+フィールドの点と基準点との距離で並べます（Issue #2143）。各ヒットは、自分の距離を
+メートルで `SearchResult::distance` に持ちます。すべてのカフェを近い順に並べ、
+それぞれがどれだけ離れているかを表示できます。
+
+```rust
+use laurus::{GeoPoint, SearchRequestBuilder, SortField, SortOrder};
+
+let tokyo_station = GeoPoint::new(35.6812, 139.7671);
+let request = SearchRequestBuilder::new()
+    .query_dsl("category:cafe")
+    .sort_by(SortField::Distance {
+        field: "location".to_string(),
+        center: tokyo_station.into(),
+        order: SortOrder::Asc, // 近い順
+    })
+    .build();
+for hit in engine.search(request).await?.results {
+    if let Some(meters) = hit.distance {
+        println!("{}: {meters:.0} m", hit.id);
+    }
+}
+```
+
+- `Geo` フィールドの距離は、`GeoDistanceQuery` と同じ、球面に沿った距離です。
+  基準点は `GeoPoint` で渡します。`Geo3d` フィールドの距離は、`GeoEcefPoint`
+  で渡した基準点からの直線距離です。
+- 複数の点を持つドキュメントは、昇順でも降順でも、最も近い点で測ります。
+- 点の無いドキュメントは、昇順でも降順でも最後になり、距離を持ちません。
+- 同じ距離のドキュメントは、内部のドキュメント ID の順、つまり書き込んだ順に並びます。
+
+並べ替えずに距離だけを受け取るには、`.distance("location", tokyo_station)` を
+指定します。Vector 検索とハイブリッド検索を含む、どの種類の検索でも使えて、順位は
+変わりません。両方を指定すると、ヒットは `.distance` で求めた距離を持ちます。
+
+フィールドが `stored` の点のフィールドでないとき、基準点がもう一方の種類のとき、
+基準点が緯度・経度の範囲の外か有限でないとき、検索は始まる前に `InvalidArgument` で
+失敗します。`Geo` と `Geo3d` のフィールドを**値**で並べる指定（`SortField::Field`）も
+同じです。点そのものには順序が無いからです。以前は、`Geo` フィールドを緯度の順に
+並べていました。
+
+| 欲しいもの | 使うもの |
+| :--- | :--- |
+| 一致した中で最も近い `k` 件 | [GeoNearestQuery](#geonearestquery)。基準点の近くだけを読む |
+| 一致したすべてを距離の順に、ページをめくりながら。または遠い順に | `SortField::Distance`。一致したすべてを測る |
+| 半径の中で一致したもの | `GeoDistanceQuery`。並び順は距離によるソートで決める |
+
+点はフィールドの DocValues から読みます。最初の検索が列全体を読み込みます。
+`doc_values: false` のフィールドでは、代わりに、一致した各ドキュメントの保存された
+内容を読むので、時間がかかります。
 
 ## Query DSL の使用
 

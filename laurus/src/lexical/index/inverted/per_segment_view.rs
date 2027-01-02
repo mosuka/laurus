@@ -383,6 +383,18 @@ impl LexicalIndexReader for PerSegmentReaderView {
         Ok(Some(values))
     }
 
+    fn point_columns(
+        &self,
+        field: &str,
+        dimensions: usize,
+    ) -> Result<Option<crate::lexical::reader::PointColumns>> {
+        // This segment's share only, as `point_doc_values` above.
+        let mut columns = crate::lexical::reader::PointColumns::default();
+        let seg = self.segment.read().unwrap();
+        seg.add_point_column(field, dimensions, &mut columns)?;
+        Ok(Some(columns))
+    }
+
     fn term_info_is_authoritative(&self) -> bool {
         // This view answers `term_info` from its own segment's dictionary
         // (Issue #1196); without one, the segment's documents are only

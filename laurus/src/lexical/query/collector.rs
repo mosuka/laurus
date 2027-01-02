@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering as AtomicOrde
 
 use crate::error::Result;
 use crate::lexical::query::SearchHit;
+use crate::lexical::query::distance::{Distance, Distances};
+use crate::lexical::search::searcher::{DistanceCenter, SortField, SortOrder};
 
 /// Trait for collecting search results.
 pub trait Collector: Send + Debug {
@@ -222,13 +224,106 @@ struct ScoredDoc {
     score: f32,
 }
 
+/// What a sorted search ranks its matches by, and in which order: a
+/// [`SortField`] other than the score.
+#[derive(Debug, Clone)]
+pub(crate) struct SortSpec {
+    pub(crate) key: SortKey,
+    pub(crate) order: KeyOrder,
+}
+
+/// The value a sorted search ranks a document by.
+#[derive(Debug, Clone)]
+pub(crate) enum SortKey {
+    /// The document's value of a field.
+    Field(String),
+    /// The distance of the document's points of `field` from `center`
+    /// (Issue #2143).
+    Distance {
+        field: String,
+        center: DistanceCenter,
+    },
+}
+
+impl SortSpec {
+    /// A sort by the values of the field `name`.
+    pub(crate) fn of_field(name: &str, ascending: bool) -> Self {
+        SortSpec {
+            key: SortKey::Field(name.to_string()),
+            order: KeyOrder::of_field(ascending),
+        }
+    }
+
+    /// What `sort_by` ranks by, or `None` for the score.
+    pub(crate) fn of(sort_by: &SortField) -> Option<Self> {
+        match sort_by {
+            SortField::Score => None,
+            SortField::Field { name, order } => {
+                Some(Self::of_field(name, matches!(order, SortOrder::Asc)))
+            }
+            SortField::Distance {
+                field,
+                center,
+                order,
+            } => Some(SortSpec {
+                key: SortKey::Distance {
+                    field: field.clone(),
+                    center: *center,
+                },
+                order: KeyOrder {
+                    ascending: matches!(order, SortOrder::Asc),
+                    missing_last: true,
+                },
+            }),
+        }
+    }
+}
+
+/// The order of a sorted search over its sort values.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct KeyOrder {
+    /// Smallest first, rather than largest first.
+    pub(crate) ascending: bool,
+    /// Whether a document without a value ranks last whichever the
+    /// direction. Otherwise it ranks as if it had the largest value: last
+    /// when ascending, first when descending.
+    pub(crate) missing_last: bool,
+}
+
+impl KeyOrder {
+    /// The order of a sort by a field's values.
+    pub(crate) fn of_field(ascending: bool) -> Self {
+        KeyOrder {
+            ascending,
+            missing_last: false,
+        }
+    }
+
+    /// How `a` and `b` rank: `Less` when `a` ranks better.
+    fn compare(
+        self,
+        a: &crate::lexical::core::field::FieldValue,
+        b: &crate::lexical::core::field::FieldValue,
+    ) -> Ordering {
+        use crate::lexical::core::field::FieldValue;
+
+        let key = compare_sort_key(a, b);
+        let missing = matches!(a, FieldValue::Null) || matches!(b, FieldValue::Null);
+        if self.ascending || (self.missing_last && missing) {
+            key
+        } else {
+            key.reverse()
+        }
+    }
+}
+
 /// A document with field value for field-based sorting.
 #[derive(Debug)]
 struct FieldScoredDoc {
     doc_id: u64,
     score: f32,
     field_value: crate::lexical::core::field::FieldValue,
-    ascending: bool,
+    order: KeyOrder,
 }
 
 /// A ranked sort-field hit carrying the value it was ranked by, so a
@@ -243,24 +338,28 @@ pub(crate) struct FieldHit {
 /// Bounded top-K over sort-field values with no reader access (#1127).
 ///
 /// Owns the comparator contract — [`FieldScoredDoc`]'s `Ord`, i.e.
-/// [`compare_sort_key`] plus the doc-id tie-break — for both
+/// [`KeyOrder::compare`] plus the doc-id tie-break — for both
 /// [`TopFieldCollector`] and the field-sorted fanout merge, so the two
 /// can never disagree on order. Having no reader is the point: a merge
 /// built on this type cannot re-resolve a value it was already handed.
 #[derive(Debug)]
 pub(crate) struct FieldTopK {
     max_docs: usize,
-    ascending: bool,
+    order: KeyOrder,
+    /// Whether the values are distances, which the hits carry (Issue #2143).
+    distances: bool,
     /// Max-heap whose `Ord`-greatest element is the current worst
     /// ranked document (see [`FieldScoredDoc::cmp`]).
     hits: BinaryHeap<FieldScoredDoc>,
 }
 
 impl FieldTopK {
-    pub(crate) fn new(max_docs: usize, ascending: bool) -> Self {
+    /// The best `max_docs` documents of `sort`.
+    pub(crate) fn new(max_docs: usize, sort: &SortSpec) -> Self {
         FieldTopK {
             max_docs,
-            ascending,
+            order: sort.order,
+            distances: matches!(sort.key, SortKey::Distance { .. }),
             hits: BinaryHeap::new(),
         }
     }
@@ -268,6 +367,27 @@ impl FieldTopK {
     /// Maximum number of hits retained.
     pub(crate) fn capacity(&self) -> usize {
         self.max_docs
+    }
+
+    /// The largest distance a document may have to be kept, in a sort by
+    /// distance with the nearest first: that of the last hit once there is no
+    /// room for more. `None` while any distance will do.
+    fn farthest(&self) -> Option<f64> {
+        if !self.order.ascending || self.hits.len() < self.max_docs {
+            return None;
+        }
+        self.distance(self.hits.peek()?)
+    }
+
+    /// The distance that `doc` is ranked by, in a sort by distance, if it has
+    /// a point.
+    fn distance(&self, doc: &FieldScoredDoc) -> Option<f64> {
+        use crate::lexical::core::field::FieldValue;
+
+        match doc.field_value {
+            FieldValue::Float64(distance) if self.distances => Some(distance),
+            _ => None,
+        }
     }
 
     /// Offer a hit: kept while there is room, otherwise it replaces the
@@ -282,7 +402,7 @@ impl FieldTopK {
             doc_id: hit.doc_id,
             score: hit.score,
             field_value: hit.value,
-            ascending: self.ascending,
+            order: self.order,
         };
 
         if self.hits.len() < self.max_docs {
@@ -301,11 +421,12 @@ impl FieldTopK {
         self.hits.clear();
     }
 
-    /// Retained hits best-first as [`SearchHit`]s (`document: None`).
+    /// Retained hits best-first as [`SearchHit`]s (`document: None`), with
+    /// the distances they are ranked by in a sort by distance.
     ///
     /// `FieldScoredDoc::Ord` is defined so that `Less` always means
     /// "ranks better" for both sort directions, so a plain ascending
-    /// sort yields best-first output regardless of `ascending`. Sorts
+    /// sort yields best-first output regardless of the direction. Sorts
     /// references so no `FieldValue` is cloned.
     pub(crate) fn sorted_search_hits(&self) -> Vec<SearchHit> {
         let mut sorted: Vec<&FieldScoredDoc> = self.hits.iter().collect();
@@ -316,6 +437,7 @@ impl FieldTopK {
             .map(|doc| SearchHit {
                 doc_id: doc.doc_id,
                 score: doc.score,
+                distance: self.distance(doc),
                 document: None,
             })
             .collect()
@@ -335,7 +457,8 @@ impl FieldTopK {
     }
 }
 
-/// A collector that keeps the top N documents sorted by a field value.
+/// A collector that keeps the top N documents sorted by a field value, or by
+/// the distance of a field's points from a center (Issue #2143).
 /// This performs sorting during collection (Lucene-style) rather than after.
 ///
 /// Composes a reader-free `FieldTopK` for the ranking itself and adds
@@ -345,14 +468,30 @@ impl FieldTopK {
 pub struct TopFieldCollector<'a> {
     /// Minimum score threshold.
     min_score: f32,
-    /// Field name to sort by.
-    field_name: String,
+    /// What the documents are sorted by.
+    values: SortValues,
     /// Ranked hits; capacity and sort direction live here.
     top_k: FieldTopK,
     /// Total number of documents processed.
     total_hits: u64,
     /// Reference to the index reader for accessing field values.
     reader: &'a dyn crate::lexical::reader::LexicalIndexReader,
+}
+
+/// Where a [`TopFieldCollector`] gets a document's sort value.
+#[derive(Debug)]
+enum SortValues {
+    /// From the document's value of a field.
+    Field(FieldValues),
+    /// From the distance of its points (Issue #2143).
+    Distance(Distances),
+}
+
+/// A field's values, as a sort reads them one document at a time.
+#[derive(Debug)]
+struct FieldValues {
+    /// Field name to sort by.
+    field_name: String,
     /// Whether ANY segment has a DocValues column for `field_name`,
     /// resolved once, by the first document that needs its value (Issue
     /// #1053). `field_name` is fixed for the whole collector's lifetime, so
@@ -368,7 +507,7 @@ pub struct TopFieldCollector<'a> {
     /// `true` does not guarantee `get_doc_value` will find a value for
     /// every doc -- a segment lacking the column entirely (mixed old/new
     /// segments, or a field with `doc_values: false`) still needs the
-    /// stored-document fallback per miss. See [`Self::get_field_value`].
+    /// stored-document fallback per miss. See [`Self::get`].
     has_dv: Option<bool>,
 }
 
@@ -391,16 +530,44 @@ impl<'a> TopFieldCollector<'a> {
         ascending: bool,
         reader: &'a dyn crate::lexical::reader::LexicalIndexReader,
     ) -> Self {
+        let sort = SortSpec::of_field(&field_name, ascending);
+        Self::sorted_by(max_docs, min_score, &sort, reader)
+    }
+
+    /// Create a new collector of the top documents of `sort`, with minimum
+    /// score threshold.
+    pub(crate) fn sorted_by(
+        max_docs: usize,
+        min_score: f32,
+        sort: &SortSpec,
+        reader: &'a dyn crate::lexical::reader::LexicalIndexReader,
+    ) -> Self {
+        let values = match &sort.key {
+            SortKey::Field(name) => SortValues::Field(FieldValues {
+                field_name: name.clone(),
+                has_dv: None,
+            }),
+            SortKey::Distance { field, center } => {
+                SortValues::Distance(Distances::new(field.clone(), center))
+            }
+        };
         TopFieldCollector {
             min_score,
-            field_name,
-            top_k: FieldTopK::new(max_docs, ascending),
+            values,
+            top_k: FieldTopK::new(max_docs, sort),
             total_hits: 0,
             reader,
-            has_dv: None,
         }
     }
 
+    /// Consume the collector, yielding its top-K best-first together with
+    /// the sort value each entry was ranked by (#1127).
+    pub(crate) fn into_field_hits(self) -> Vec<FieldHit> {
+        self.top_k.into_sorted_hits()
+    }
+}
+
+impl FieldValues {
     /// Get the field value for a document, preferring DocValues.
     ///
     /// When `field_name` has no DocValues column at all, or a `Some`
@@ -420,38 +587,36 @@ impl<'a> TopFieldCollector<'a> {
     /// Returns the reader's error when the DocValues or the stored document
     /// cannot be read (Issue #1906), rather than ranking the document as
     /// one without a value.
-    fn get_field_value(&mut self, doc_id: u64) -> Result<crate::lexical::core::field::FieldValue> {
+    fn get(
+        &mut self,
+        reader: &dyn crate::lexical::reader::LexicalIndexReader,
+        doc_id: u64,
+    ) -> Result<crate::lexical::core::field::FieldValue> {
         use crate::lexical::core::field::FieldValue;
 
         let has_dv = match self.has_dv {
             Some(has_dv) => has_dv,
             None => {
-                let has_dv = self.reader.has_doc_values(&self.field_name)?;
+                let has_dv = reader.has_doc_values(&self.field_name)?;
                 self.has_dv = Some(has_dv);
                 has_dv
             }
         };
-        if has_dv && let Some(value) = self.reader.get_doc_value(&self.field_name, doc_id)? {
+        if has_dv && let Some(value) = reader.get_doc_value(&self.field_name, doc_id)? {
             return Ok(value);
         }
 
-        Ok(
-            match self.reader.document_fields(doc_id, &[&self.field_name])? {
-                Some(mut fields) => fields.remove(&self.field_name).unwrap_or(FieldValue::Null),
-                None => FieldValue::Null,
-            },
-        )
-    }
-
-    /// Consume the collector, yielding its top-K best-first together with
-    /// the sort value each entry was ranked by (#1127).
-    pub(crate) fn into_field_hits(self) -> Vec<FieldHit> {
-        self.top_k.into_sorted_hits()
+        Ok(match reader.document_fields(doc_id, &[&self.field_name])? {
+            Some(mut fields) => fields.remove(&self.field_name).unwrap_or(FieldValue::Null),
+            None => FieldValue::Null,
+        })
     }
 }
 
 impl<'a> Collector for TopFieldCollector<'a> {
     fn collect(&mut self, doc_id: u64, score: f32) -> Result<()> {
+        use crate::lexical::core::field::FieldValue;
+
         // A document below `min_score` is not a match of the search, so it
         // is not counted (Issue #1472); one above it is, with a zero limit
         // too.
@@ -467,7 +632,18 @@ impl<'a> Collector for TopFieldCollector<'a> {
         }
 
         // Get field value during collection (Lucene-style)
-        let value = self.get_field_value(doc_id)?;
+        let value = match &mut self.values {
+            SortValues::Field(values) => values.get(self.reader, doc_id)?,
+            SortValues::Distance(distances) => {
+                match distances.of(self.reader, doc_id, self.top_k.farthest())? {
+                    Distance::At(distance) => {
+                        distance.map_or(FieldValue::Null, FieldValue::Float64)
+                    }
+                    // It ranks below every hit of a full top-K.
+                    Distance::Farther => return Ok(()),
+                }
+            }
+        };
         self.top_k.push(FieldHit {
             doc_id,
             score,
@@ -531,8 +707,8 @@ impl PartialOrd for FieldScoredDoc {
 /// `FieldTopK::sorted_search_hits` (final output order) — see #608.
 ///
 /// `Null` always sorts greatest (last in ascending order), independent
-/// of sort direction; direction is applied by the caller via
-/// [`Ordering::reverse`].
+/// of sort direction; the direction, and where `Null` goes when it is
+/// descending, are applied by [`KeyOrder::compare`].
 ///
 /// Mixed-type pairs (#945): `Int64` vs `Float64` compare numerically —
 /// a dynamic-schema field can store `42` and `42.5` as different
@@ -608,9 +784,9 @@ impl Ord for FieldScoredDoc {
     /// (#608; mirrors [`ScoredDoc::cmp`]'s min-heap-via-reversal
     /// pattern for `TopDocsCollector`).
     fn cmp(&self, other: &Self) -> Ordering {
-        let key = compare_sort_key(&self.field_value, &other.field_value);
-        let by_rank = if self.ascending { key } else { key.reverse() };
-        by_rank.then_with(|| self.doc_id.cmp(&other.doc_id))
+        self.order
+            .compare(&self.field_value, &other.field_value)
+            .then_with(|| self.doc_id.cmp(&other.doc_id))
     }
 }
 
@@ -868,6 +1044,7 @@ impl Collector for TopDocsCollector {
             .map(|doc| SearchHit {
                 doc_id: doc.doc_id,
                 score: doc.score,
+                distance: None,
                 document: None,
             })
             .collect()
@@ -1058,6 +1235,7 @@ impl Collector for AllDocsCollector {
             self.hits.push(SearchHit {
                 doc_id,
                 score,
+                distance: None,
                 document: None,
             });
             // Invalidate cached sorted results.
@@ -1918,7 +2096,7 @@ mod tests {
             }
             let expected: Vec<u64> = whole.results().iter().map(|h| h.doc_id).collect();
 
-            let mut merged = FieldTopK::new(limit, ascending);
+            let mut merged = FieldTopK::new(limit, &SortSpec::of_field("v", ascending));
             for partition in 0..3u64 {
                 let mut part =
                     TopFieldCollector::new(limit, "value".to_string(), ascending, &reader);
@@ -1944,7 +2122,7 @@ mod tests {
         use crate::lexical::core::field::FieldValue;
 
         let ids = |ascending: bool| -> Vec<u64> {
-            let mut top_k = FieldTopK::new(3, ascending);
+            let mut top_k = FieldTopK::new(3, &SortSpec::of_field("v", ascending));
             for i in 1..=5u64 {
                 top_k.push(FieldHit {
                     doc_id: i,
@@ -1967,7 +2145,7 @@ mod tests {
     fn field_top_k_zero_capacity_accepts_nothing() {
         use crate::lexical::core::field::FieldValue;
 
-        let mut top_k = FieldTopK::new(0, true);
+        let mut top_k = FieldTopK::new(0, &SortSpec::of_field("v", true));
         top_k.push(FieldHit {
             doc_id: 1,
             score: 1.0,
@@ -1982,7 +2160,7 @@ mod tests {
     fn field_top_k_into_sorted_hits_is_best_first_and_keeps_values() {
         use crate::lexical::core::field::FieldValue;
 
-        let mut top_k = FieldTopK::new(3, true);
+        let mut top_k = FieldTopK::new(3, &SortSpec::of_field("v", true));
         for (doc_id, value) in [(1u64, 30i64), (2, 10), (3, 20), (4, 40)] {
             top_k.push(FieldHit {
                 doc_id,

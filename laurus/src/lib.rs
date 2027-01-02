@@ -108,7 +108,7 @@ pub use engine::schema::{
     DynamicFieldPolicy, FieldChangeKind, FieldOption, Schema, classify_change, validate_field_name,
 };
 pub use engine::search::{
-    FusionAlgorithm, GroupBy, HighlightOptions, HybridMode, LateInteractionQuery,
+    DistanceFrom, FusionAlgorithm, GroupBy, HighlightOptions, HybridMode, LateInteractionQuery,
     LexicalSearchOptions, RescoreOptions, Rescorer, SearchQuery, SearchRequest,
     SearchRequestBuilder, SearchResponse, SearchResult, VectorSearchOptions, VectorSearchQuery,
 };
@@ -126,8 +126,8 @@ pub use lexical::core::field::{
 pub use lexical::search::features::highlight::HighlightConfig;
 pub use lexical::search::features::spell_correct::{Correction, TermSuggestions};
 pub use lexical::search::searcher::{
-    LexicalSearchParams, LexicalSearchQuery, LexicalSearchRequest, SortField, SortOrder, TotalHits,
-    TotalHitsRelation, TrackTotalHits,
+    DistanceCenter, LexicalSearchParams, LexicalSearchQuery, LexicalSearchRequest, SortField,
+    SortOrder, TotalHits, TotalHitsRelation, TrackTotalHits,
 };
 pub use maintenance::deletion::DeletionConfig;
 pub use spelling::{StringDistance, SuggestMode, SuggestWord, SuggestWordComparator};

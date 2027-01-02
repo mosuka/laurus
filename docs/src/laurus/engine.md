@@ -382,6 +382,7 @@ multiple times and is a no-op for lexical-only workloads.
 | `vector_options` | `VectorSearchOptions` | Default | Parameters controlling vector search behavior |
 | `rescore` | `Option<RescoreOptions>` | None | Second stage that reorders the top first-stage candidates ([Late-Interaction Rescore](../concepts/search/vector_search.md#late-interaction-rescore)) |
 | `group_by` | `Option<GroupBy>` | None | Group the ranked hits by a field's value; when set, `limit` and `offset` count groups ([Result Grouping](../concepts/search/result_grouping.md)) |
+| `distance` | `Option<DistanceFrom>` | None | Return each hit's distance, in meters, from a point, in any kind of search. `None` returns that of a `sort_by` by distance ([Sorting by Distance](../concepts/search/lexical_search.md#sorting-by-distance)) |
 | `track_total_hits` | `TrackTotalHits` | `Disabled` | How many matches to count for `SearchResponse::total_hits`: `Disabled` (none), `UpTo(n)` or `Exact` (see [Total hits](#total-hits)) |
 | `allow_partial_results` | `bool` | `false` | Return the hits collected when the time limit is reached, marked `partial`, instead of failing (see [Partial results](#partial-results)) |
 
@@ -435,7 +436,7 @@ if let Some(total) = response.total_hits {
 | `min_score` | `f32` | 0.0 | Minimum score threshold; must be finite. A search rejects a negative boost, so lexical scores are never negative and a negative threshold is the same as `0.0` |
 | `timeout_ms` | `Option<u64>` | None | Time limit of the lexical search in milliseconds; past it the search fails with `DeadlineExceeded`, or, when it allows partial results, returns what it collected (see [Partial results](#partial-results)). It also bounds the walk over a field's terms that expands a multi-term query |
 | `parallel` | `bool` | false | Run segment search in parallel |
-| `sort_by` | `SortField` | `Score` | Sort order for lexical results |
+| `sort_by` | `SortField` | `Score` | Sort order for lexical results: by `Score`, by a `Field`'s value or by `Distance` ([Sorting by Distance](../concepts/search/lexical_search.md#sorting-by-distance)). A search with a vector part is ordered by score, and fails with `InvalidArgument` for any other |
 | `highlight` | `Option<HighlightOptions>` | None | Fields and configuration for search-result highlighting; `None` leaves every hit's `SearchResult::highlights` empty. Set via `SearchRequestBuilder::highlight` / `.highlight_config`, see [Highlighting](./highlighting.md). Ignored by vector-only requests. |
 
 ## FusionAlgorithm
