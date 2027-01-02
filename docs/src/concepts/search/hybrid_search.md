@@ -155,9 +155,10 @@ Each score is min-max normalized within its own result list first. Each weight m
 | `offset` | `usize` | 0 | Number of results to skip (for pagination) |
 | `fusion_algorithm` | `Option<FusionAlgorithm>` | `None` (uses `RRF { k: 60.0 }` when both results exist) | How to merge lexical and vector results |
 | `filter_query` | `Option<Box<dyn Query>>` | None | Pre-filter using a lexical query (restricts both lexical and vector results) |
-| `lexical_options` | `LexicalSearchOptions` | Default | Parameters controlling lexical search behavior (field boosts, min score, timeout, etc.) |
+| `lexical_options` | `LexicalSearchOptions` | Default | Parameters controlling lexical search behavior (field boosts, min score, timeout, etc.). Hybrid results are ordered by score, so a `sort_by` other than `Score` fails with `InvalidArgument` |
 | `vector_options` | `VectorSearchOptions` | Default | Parameters controlling vector search behavior (score mode, min score) |
 | `rescore` | `Option<RescoreOptions>` | None | Reorder the top fused candidates with late interaction (see [Rescoring the Fused Results](#rescoring-the-fused-results)) |
+| `distance` | `Option<DistanceFrom>` | None | Return each result's distance from a point ([Sorting by Distance](lexical_search.md#sorting-by-distance)) |
 
 ## SearchResult
 
@@ -167,6 +168,7 @@ Each result contains:
 | :--- | :--- | :--- |
 | `id` | `String` | External document ID |
 | `score` | `f32` | Fused relevance score, or the late-interaction score of a rescored hit |
+| `distance` | `Option<f64>` | Distance in meters, if requested via `distance` |
 | `document` | `Option<Document>` | Full document content (if loaded) |
 | `highlights` | `HashMap<String, Vec<String>>` | Highlighted fragments, if requested via `lexical_options.highlight` |
 

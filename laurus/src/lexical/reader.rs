@@ -87,24 +87,41 @@ pub struct ReadTerm {
 /// queries read them.
 #[derive(Debug, Clone)]
 pub struct PointDocValues {
-    /// One entry per segment whose tree indexes the field.
-    segments: Vec<SegmentPointValues>,
+    /// One entry per segment whose tree indexes the field: its column, and
+    /// the points its tree of the field holds, deleted documents' included.
+    segments: Vec<(SegmentPointColumn, u64)>,
 }
 
-/// One segment's share of [`PointDocValues`].
+/// One segment's compact column of a point field (Issue #1954).
 #[derive(Debug, Clone)]
-struct SegmentPointValues {
-    /// The segment's range of ids, the only ids it can hold.
-    min_doc_id: u64,
-    max_doc_id: u64,
-    /// The segment's column of the field's points, which holds its deleted
+pub(crate) struct SegmentPointColumn {
+    /// The smallest id the segment can hold.
+    pub(crate) min_doc_id: u64,
+    /// The largest id the segment can hold.
+    pub(crate) max_doc_id: u64,
+    /// The column of the field's points, which holds the segment's deleted
     /// documents' too.
-    column: Arc<GeoColumn>,
+    pub(crate) column: Arc<GeoColumn>,
     /// The segment's deleted documents, if it has any.
-    deleted: Option<Arc<DeletedDocs>>,
-    /// The points the segment's tree of the field holds, deleted
-    /// documents' included.
-    tree_points: u64,
+    pub(crate) deleted: Option<Arc<DeletedDocs>>,
+}
+
+impl SegmentPointColumn {
+    /// The coordinates of `doc_id`'s points, when the segment holds the
+    /// document live: empty when it does not, or has no point of it.
+    fn live_points(&self, doc_id: u64) -> &[f64] {
+        if doc_id < self.min_doc_id || doc_id > self.max_doc_id {
+            return &[];
+        }
+        if self
+            .deleted
+            .as_ref()
+            .is_some_and(|deleted| deleted.contains(doc_id))
+        {
+            return &[];
+        }
+        self.column.points(doc_id)
+    }
 }
 
 impl PointDocValues {
@@ -115,24 +132,10 @@ impl PointDocValues {
         }
     }
 
-    /// Add a segment holding the ids `min_doc_id..=max_doc_id`, with its
-    /// column of the field, its deleted documents, and the points its tree
-    /// of the field holds.
-    pub(crate) fn push(
-        &mut self,
-        min_doc_id: u64,
-        max_doc_id: u64,
-        column: Arc<GeoColumn>,
-        deleted: Option<Arc<DeletedDocs>>,
-        tree_points: u64,
-    ) {
-        self.segments.push(SegmentPointValues {
-            min_doc_id,
-            max_doc_id,
-            column,
-            deleted,
-            tree_points,
-        });
+    /// Add a segment's column of the field, and the points its tree of the
+    /// field holds.
+    pub(crate) fn push(&mut self, column: SegmentPointColumn, tree_points: u64) {
+        self.segments.push((column, tree_points));
     }
 
     /// Whether each segment's column holds as many points as its tree does,
@@ -150,7 +153,7 @@ impl PointDocValues {
     pub(crate) fn hold_the_trees_points(&self) -> bool {
         self.segments
             .iter()
-            .all(|segment| segment.column.point_count() == segment.tree_points)
+            .all(|(segment, tree_points)| segment.column.point_count() == *tree_points)
     }
 
     /// Call `f` with the coordinates of `doc_id`'s points, the
@@ -159,18 +162,8 @@ impl PointDocValues {
     /// segments' trees, each filtered by its own segment's deletions, would
     /// find of the document.
     pub(crate) fn for_each_live_points(&self, doc_id: u64, mut f: impl FnMut(&[f64])) {
-        for segment in &self.segments {
-            if doc_id < segment.min_doc_id || doc_id > segment.max_doc_id {
-                continue;
-            }
-            if segment
-                .deleted
-                .as_ref()
-                .is_some_and(|deleted| deleted.contains(doc_id))
-            {
-                continue;
-            }
-            let points = segment.column.points(doc_id);
+        for (segment, _) in &self.segments {
+            let points = segment.live_points(doc_id);
             if !points.is_empty() {
                 f(points);
             }
@@ -180,9 +173,62 @@ impl PointDocValues {
     /// The smallest and the largest id the segments can hold, or `None`
     /// without a segment.
     pub(crate) fn id_span(&self) -> Option<(u64, u64)> {
-        let first = self.segments.iter().map(|s| s.min_doc_id).min()?;
-        let last = self.segments.iter().map(|s| s.max_doc_id).max()?;
+        let first = self.segments.iter().map(|(s, _)| s.min_doc_id).min()?;
+        let last = self.segments.iter().map(|(s, _)| s.max_doc_id).max()?;
         Some((first, last))
+    }
+}
+
+/// A point field's DocValues over every segment, whether or not its BKD tree
+/// indexes the field (Issue #2143), from
+/// [`LexicalIndexReader::point_columns`]: what a sort by distance measures a
+/// document's points from.
+///
+/// Unlike [`PointDocValues`], which stands in for a walk of the trees, this
+/// stands in for the documents' stored values, and tells which documents'
+/// stored values must be read instead. Only the crate's readers make them.
+#[derive(Debug, Clone, Default)]
+pub struct PointColumns {
+    /// The segments with a column of the field.
+    columns: Vec<SegmentPointColumn>,
+    /// The ranges of ids of the segments without one.
+    without: Vec<(u64, u64)>,
+}
+
+impl PointColumns {
+    /// Add a segment that has a column of the field.
+    pub(crate) fn push(&mut self, column: SegmentPointColumn) {
+        self.columns.push(column);
+    }
+
+    /// Add a segment that has none, holding the ids
+    /// `min_doc_id..=max_doc_id`.
+    pub(crate) fn push_without(&mut self, min_doc_id: u64, max_doc_id: u64) {
+        self.without.push((min_doc_id, max_doc_id));
+    }
+
+    /// The coordinates of `doc_id`'s points, one point after another.
+    ///
+    /// # Returns
+    ///
+    /// `None` when the columns cannot tell, as the document may be in a
+    /// segment without one: its stored value tells. Empty when the document
+    /// has no point.
+    pub(crate) fn points(&self, doc_id: u64) -> Option<&[f64]> {
+        // A document is live in one segment.
+        let found = self
+            .columns
+            .iter()
+            .map(|segment| segment.live_points(doc_id))
+            .find(|points| !points.is_empty());
+        if found.is_some() {
+            return found;
+        }
+        let may_be_without = self
+            .without
+            .iter()
+            .any(|&(first, last)| (first..=last).contains(&doc_id));
+        (!may_be_without).then_some(&[])
     }
 }
 
@@ -654,6 +700,22 @@ pub trait LexicalIndexReader: Send + Sync + std::fmt::Debug {
     ///
     /// Returns an error if a segment's tree or DocValues cannot be read.
     fn point_doc_values(&self, field: &str, dimensions: usize) -> Result<Option<PointDocValues>> {
+        let _ = (field, dimensions);
+        Ok(None)
+    }
+
+    /// `field`'s points of `dimensions` coordinates (2 for `Geo`, 3 for
+    /// `Geo3d`) from its DocValues, over every segment, for a sort by
+    /// distance (Issue #2143). Each segment builds a compact column of them
+    /// once, as for [`point_doc_values`](Self::point_doc_values).
+    ///
+    /// The default is `None`: the sort then reads each document's stored
+    /// value.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a segment's DocValues cannot be read.
+    fn point_columns(&self, field: &str, dimensions: usize) -> Result<Option<PointColumns>> {
         let _ = (field, dimensions);
         Ok(None)
     }

@@ -5,6 +5,7 @@ pub mod boolean;
 pub(crate) mod clause_sum;
 pub mod collector;
 pub mod constant_score;
+pub(crate) mod distance;
 pub mod fuzzy;
 pub mod geo;
 pub mod geo3d;
@@ -93,6 +94,10 @@ pub struct SearchHit {
     pub doc_id: u64,
     /// The relevance score.
     pub score: f32,
+    /// The distance, in meters, that a sort by distance ranked the document
+    /// by (Issue #2143). `None` for any other search, and for a document
+    /// without a point.
+    pub distance: Option<f64>,
     /// The document (if retrieved).
     pub document: Option<Document>,
 }

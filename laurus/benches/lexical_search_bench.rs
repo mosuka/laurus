@@ -121,14 +121,16 @@ use common::{SAMPLE_SIZE_FAST, SAMPLE_SIZE_SLOW};
 
 use laurus::analysis::analyzer::analyzer::Analyzer;
 use laurus::analysis::analyzer::standard::StandardAnalyzer;
-use laurus::lexical::core::field::IntegerOption;
+use laurus::lexical::core::field::{GeoOption, IntegerOption};
 use laurus::lexical::{
     BooleanQuery, FuzzyQuery, PhraseQuery, SynonymQuery, TermQuery, TextOption, WildcardQuery,
 };
 use laurus::storage::Storage;
 use laurus::storage::file::FileStorageConfig;
 use laurus::storage::{StorageConfig, StorageFactory};
-use laurus::{Document, Engine, LexicalSearchQuery, Result, Schema, SearchRequestBuilder};
+use laurus::{
+    Document, Engine, GeoPoint, LexicalSearchQuery, Result, Schema, SearchRequestBuilder,
+};
 
 /// Words present in **every** document. Drives the high-document-frequency
 /// region of the term distribution and gives WAND / MaxScore early-
@@ -330,6 +332,7 @@ async fn build_engine_into_storage(
         .add_text_field("category", TextOption::default())
         .add_integer_field("year", IntegerOption::default())
         .add_integer_field("seq", IntegerOption::default())
+        .add_geo_field("location", GeoOption::default())
         .add_default_field("body")
         .build();
 
@@ -352,6 +355,13 @@ async fn build_engine_into_storage(
             // shape #944 Phase B's segment pruning targets. `year`
             // cycles every 5 docs and therefore overlaps everywhere.
             .add_integer("seq", i as i64)
+            // Spread over the globe, in no order of distance from any
+            // point: multiplying by a large odd number scatters them.
+            .add_geo(
+                "location",
+                (i.wrapping_mul(2_654_435_761) % 1_800) as f64 / 10.0 - 90.0,
+                (i.wrapping_mul(1_597_334_677) % 3_600) as f64 / 10.0 - 180.0,
+            )
             .build();
 
         engine.add_document(&i.to_string(), doc).await?;
@@ -394,7 +404,7 @@ impl EngineShape {
 /// `build_body` / `build_body_skewed` synthesis, or laurus's segment
 /// format. Caches written under a stale version are rebuilt
 /// automatically (the helper compares against `.bench_version`).
-const BENCH_INDEX_FORMAT_VERSION: &str = "2";
+const BENCH_INDEX_FORMAT_VERSION: &str = "3";
 
 /// Process-and-cargo-wide cache directory for pre-built indexes.
 /// `target/laurus_bench_index_cache/<shape>_<n>_segs<k>_v<N>/` holds a
@@ -454,6 +464,7 @@ async fn open_persistent_engine(dir: &Path) -> Result<Engine> {
         .add_text_field("category", TextOption::default())
         .add_integer_field("year", IntegerOption::default())
         .add_integer_field("seq", IntegerOption::default())
+        .add_geo_field("location", GeoOption::default())
         .add_default_field("body")
         .build();
     Engine::builder(storage, schema)
@@ -675,7 +686,9 @@ fn bench_term_query_varying_limit(c: &mut Criterion) {
 
 /// Field-sorted top-K (#944 Phase A). The corpus's `year` integer field
 /// is DocValues-backed, so `sort_by(year)` exercises the
-/// `TopFieldCollector` path end-to-end. Parameterised over segment
+/// `TopFieldCollector` path end-to-end. `location` is sorted by the
+/// distance from a point instead (#2143), over the same matches.
+/// Parameterised over segment
 /// count: the single-segment case measures the scan itself; the
 /// multi-segment case measures the per-segment fanout.
 fn bench_field_sorted_query(c: &mut Criterion) {
@@ -686,7 +699,25 @@ fn bench_field_sorted_query(c: &mut Criterion) {
         .last()
         .expect("corpus_sizes() must be non-empty");
 
-    for &(sort_field, segment_count) in &[("year", 1usize), ("year", 4), ("seq", 4)] {
+    let sort_of = |field: &str| match field {
+        "location" => SortField::Distance {
+            field: field.into(),
+            center: GeoPoint::new(35.6812, 139.7671).into(),
+            order: SortOrder::Asc,
+        },
+        _ => SortField::Field {
+            name: field.into(),
+            order: SortOrder::Desc,
+        },
+    };
+
+    for &(sort_field, segment_count) in &[
+        ("year", 1usize),
+        ("year", 4),
+        ("seq", 4),
+        ("location", 1),
+        ("location", 4),
+    ] {
         let engine = cached_engine(&rt, EngineShape::Uniform, corpus_n, segment_count);
 
         // Sanity probe: the sorted search must return hits.
@@ -694,10 +725,7 @@ fn bench_field_sorted_query(c: &mut Criterion) {
             let query = Box::new(TermQuery::new("body", "programming"));
             let request = SearchRequestBuilder::new()
                 .lexical_query(LexicalSearchQuery::Obj(query))
-                .sort_by(SortField::Field {
-                    name: sort_field.into(),
-                    order: SortOrder::Desc,
-                })
+                .sort_by(sort_of(sort_field))
                 .limit(10)
                 .build();
             engine.search(request).await.unwrap().results
@@ -723,10 +751,7 @@ fn bench_field_sorted_query(c: &mut Criterion) {
                             let query = Box::new(TermQuery::new("body", "programming"));
                             let request = SearchRequestBuilder::new()
                                 .lexical_query(LexicalSearchQuery::Obj(query))
-                                .sort_by(SortField::Field {
-                                    name: sort_field.into(),
-                                    order: SortOrder::Desc,
-                                })
+                                .sort_by(sort_of(sort_field))
                                 .limit(limit)
                                 .build();
                             black_box(engine.search(request).await.unwrap().results)

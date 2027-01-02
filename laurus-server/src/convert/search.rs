@@ -1116,6 +1116,7 @@ mod tests {
         let result = SearchResult {
             id: "doc1".to_string(),
             score: 1.5,
+            distance: None,
             document: None,
             highlights,
             group_key: None,
@@ -1134,6 +1135,7 @@ mod tests {
         let result = SearchResult {
             id: "doc1".to_string(),
             score: 1.5,
+            distance: None,
             document: None,
             highlights: HashMap::new(),
             group_key: None,
@@ -1548,6 +1550,7 @@ mod tests {
         let hit = |id: &str| SearchResult {
             id: id.to_string(),
             score: 1.0,
+            distance: None,
             document: None,
             highlights: HashMap::new(),
             group_key: Some(laurus::DataValue::Text("doc".to_string())),

@@ -132,7 +132,8 @@ A collection of named field values.
 | `.lexical_min_score(f32)` | Set minimum score threshold for lexical search. The search fails with `InvalidArgument` if it is not finite |
 | `.lexical_timeout_ms(u64)` | Set lexical search timeout in milliseconds |
 | `.lexical_parallel(bool)` | Enable parallel lexical search |
-| `.sort_by(SortField)` | Set sort order for lexical search results |
+| `.sort_by(SortField)` | Set sort order for lexical search results: `SortField::Score` (default), `SortField::Field { name, order }` or `SortField::Distance { field, center, order }` ([Sorting by Distance](../concepts/search/lexical_search.md#sorting-by-distance)). The search fails with `InvalidArgument` for any but `Score` when it has a vector part |
+| `.distance(field, center)` | Return each hit's distance, in meters, of a `Geo` field from a `GeoPoint`, or of a `Geo3d` field from a `GeoEcefPoint`, in any kind of search |
 | `.highlight(fields)` | Request highlights on these stored text fields ([Highlighting](./highlighting.md)) |
 | `.highlight_config(HighlightConfig)` | Set the tag/fragment/`require_field_match` settings used for highlighting |
 | `.vector_score_mode(VectorScoreMode)` | Set score combination mode for vector search |
@@ -171,6 +172,7 @@ The `weight` of each `QueryPayload` and `QueryVector` must be finite and at leas
 | :--- | :--- | :--- |
 | `id` | `String` | External document ID |
 | `score` | `f32` | Relevance score (the late-interaction score for a rescored hit) |
+| `distance` | `Option<f64>` | With `.distance()` or a sort by distance: the distance, in meters, of the document's closest point; `None` otherwise, or when the document has no point |
 | `document` | `Option<Document>` | Document content (if loaded) |
 | `highlights` | `HashMap<String, Vec<String>>` | Highlighted fragments per field requested via `.highlight()`; empty when not requested or nothing matched ([Highlighting](./highlighting.md)) |
 | `group_key` | `Option<DataValue>` | With `.group_by()`: the value this result's group shares; `None` for an ungrouped search or a hit without a value ([Result Grouping](../concepts/search/result_grouping.md)) |

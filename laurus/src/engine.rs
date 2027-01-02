@@ -33,6 +33,7 @@ mod readings_tests;
 mod rescore;
 pub mod schema;
 pub mod search;
+mod sort;
 pub mod spell_correction;
 pub mod suggest;
 pub mod type_coercion;
@@ -1637,6 +1638,9 @@ struct RankedRound {
     vector: Option<self::grouping::ListCount>,
     /// The search's total, if the request asked for one (Issue #1472).
     total_hits: Option<self::search::TotalHits>,
+    /// The distances that a sort by distance ranked the candidates by, of
+    /// those with a point (Issue #2143). Empty for any other search.
+    distances: ahash::AHashMap<u64, f64>,
 }
 
 /// Refuse a `track_total_hits` of `UpTo(0)`, which would count nothing and
@@ -6279,7 +6283,17 @@ impl Engine {
     /// if the rescore options are invalid: a window outside
     /// `1..=RescoreOptions::MAX_WINDOW_SIZE`, a target that is not a
     /// multi-vector field, query vectors of the wrong dimension or count, or
-    /// a lexical `sort_by` on a field.
+    /// a lexical `sort_by` other than the score.
+    ///
+    /// Returns [`LaurusError::InvalidArgument`](crate::error::LaurusError::InvalidArgument)
+    /// if the lexical [`sort_by`](self::search::LexicalSearchOptions::sort_by)
+    /// is not the score in a search with a vector part, or sorts by the value
+    /// of a `Geo` or a `Geo3d` field; or if it, or
+    /// [`distance`](self::search::SearchRequest::distance), measures a field
+    /// that is not a stored `Geo` or `Geo3d` field, or from a center that is
+    /// not of the field's kind or not a valid point (Issue #2143). This is
+    /// checked before the search embeds anything, except that a query string
+    /// has a vector part only once it is parsed, which embeds it.
     ///
     /// Returns [`LaurusError::InvalidArgument`](crate::error::LaurusError::InvalidArgument)
     /// if the `group_by` options are invalid: a `group_size` outside
@@ -6423,6 +6437,7 @@ impl Engine {
             vector_options,
             rescore: request_rescore,
             group_by: request_group_by,
+            distance: request_distance,
             track_total_hits: request_track_total_hits,
             // Taken above: a corrected search runs here without it.
             spell_correction: _,
@@ -6480,6 +6495,13 @@ impl Engine {
         if let Some(group_by) = &request_group_by {
             self::grouping::validate(&self.schema.read(), group_by, request_offset, request_limit)?;
         }
+        // Issue #2143: what the distance of each hit is measured from, if it is
+        // not the one of the sort.
+        let distance = self::sort::validate(
+            &self.schema.read(),
+            &lexical_options.sort_by,
+            request_distance,
+        )?;
 
         // Validate the rescore options, and embed a text query, before any
         // search runs. Two statements on purpose: the `parking_lot` schema
@@ -6549,6 +6571,12 @@ impl Engine {
             &lexical_options,
             &vector_options,
         )?;
+        // Issue #2143: under a vector search or a hybrid fusion the ranking
+        // is the score, and `sort_by` used to be ignored (#942). A DSL string
+        // tells whether it has a vector part once it is parsed.
+        if vector_search_request.is_some() {
+            self::sort::reject_beside_vectors(&lexical_options.sort_by)?;
+        }
         // Issue #1575: parsing the DSL embedded its vector clauses and a
         // `DslWithVectors` payload, so their dimensions are checked here,
         // before a filter that matches nothing returns early. The vectors
@@ -6690,17 +6718,13 @@ impl Engine {
             // Carry the caller's resolved lexical params through (#942):
             // rebuilding the request from scratch silently dropped them.
             // `limit` / `load_documents` stay engine-controlled (overfetch
-            // and engine-side document resolution). `sort_by` applies only
-            // to lexical-only searches: under hybrid fusion the ranking is
-            // the fused score, and a field-sorted candidate set would
-            // neither survive fusion nor be a relevance top-K.
+            // and engine-side document resolution). `sort_by` is the score
+            // here when there is a vector part: any other was rejected above.
             if let Some(src) = &lexical_search_request {
                 req.params.min_score = src.params.min_score;
                 // Its `timeout_ms` becomes `lexical_interrupt` below.
                 req.params.parallel = src.params.parallel;
-                if vector_search_request.is_none() {
-                    req.params.sort_by = src.params.sort_by.clone();
-                }
+                req.params.sort_by = src.params.sort_by.clone();
             }
             Some(req)
         } else {
@@ -6786,8 +6810,13 @@ impl Engine {
                 .collect();
             #[cfg(test)]
             test_hooks::run_after_ids();
-            let (mut results, result_ids) =
-                self.resolve_hits(&pin, page, &page_interrupt(interrupt))?;
+            let (mut results, result_ids) = self.resolve_hits(
+                &pin,
+                page,
+                distance.as_ref(),
+                &round.distances,
+                &page_interrupt(interrupt),
+            )?;
 
             // 6. Highlighting: after pagination, so the cost is bounded by
             // `limit × fields` analyzer passes, fewer where the fields store
@@ -6816,6 +6845,7 @@ impl Engine {
         // together (`lexical_interrupt`).
         let mut scores = self::rescore::RescoreScores::default();
         let mut keys: ahash::AHashMap<u64, Option<crate::data::DataValue>> = ahash::AHashMap::new();
+        let mut distances = ahash::AHashMap::new();
         let mut fetch_count = fetch_count;
         let mut previous_vector = None;
         // The total of the search the groups are formed from, as the last
@@ -6850,6 +6880,7 @@ impl Engine {
                 break groups;
             }
             total_hits = round.total_hits;
+            distances.extend(round.distances);
             #[cfg(test)]
             test_hooks::run_after_ids();
             self.resolve_group_keys(&pin, &group_by.field, &round.ranked, &mut keys)?;
@@ -6892,8 +6923,13 @@ impl Engine {
             .iter()
             .flat_map(|group| group.hits.iter().copied())
             .collect();
-        let (mut results, result_ids) =
-            self.resolve_hits(&pin, hits, &page_interrupt(interrupt))?;
+        let (mut results, result_ids) = self.resolve_hits(
+            &pin,
+            hits,
+            distance.as_ref(),
+            &distances,
+            &page_interrupt(interrupt),
+        )?;
         if let (Some(options), Some(query)) = (&lexical_options.highlight, &highlight_query) {
             self.apply_highlights(
                 &mut results,
@@ -7037,6 +7073,7 @@ impl Engine {
         // least the fused candidates.
         let tracking = stage.track_total_hits.threshold().is_some();
         let mut total_hits = None;
+        let mut distances = ahash::AHashMap::new();
         let ranked: Vec<(u64, f32)> = if stage.hybrid {
             let mut fused = fuse_scores(
                 lexical_hits,
@@ -7067,6 +7104,8 @@ impl Engine {
         } else {
             // Only lexical results (or both empty).
             total_hits = lexical_total;
+            let measured = |h: &crate::lexical::query::SearchHit| Some((h.doc_id, h.distance?));
+            distances.extend(lexical_hits.iter().filter_map(measured));
             lexical_hits
                 .into_iter()
                 .map(|h| (h.doc_id, h.score))
@@ -7091,6 +7130,7 @@ impl Engine {
             lexical,
             vector,
             total_hits,
+            distances,
         })
     }
 
@@ -7318,6 +7358,9 @@ impl Engine {
     /// One batch lookup for the whole page. A hit whose id appears twice
     /// keeps only its first position. `pin`, taken before the hits were
     /// obtained, finds the documents merges dropped since (Issue #1798).
+    /// `distance` is what each hit's distance is measured from, from the
+    /// document read for it; without it, a hit has the one of `distances`, that
+    /// a sort ranked it by, if any (Issue #2143).
     ///
     /// # Returns
     ///
@@ -7327,6 +7370,8 @@ impl Engine {
         &self,
         pin: &DocumentPin,
         hits: Vec<(u64, f32)>,
+        distance: Option<&self::search::DistanceFrom>,
+        distances: &ahash::AHashMap<u64, f64>,
         interrupt: &Interrupt,
     ) -> Result<(Vec<SearchResult>, Vec<u64>)> {
         // Issue #1965: before the page's documents are read.
@@ -7342,6 +7387,10 @@ impl Engine {
                 results.push(SearchResult {
                     id: external_id,
                     score,
+                    distance: match distance {
+                        Some(distance) => document.as_ref().and_then(|doc| distance.of(doc)),
+                        None => distances.get(&doc_id).copied(),
+                    },
                     document,
                     highlights: HashMap::new(),
                     group_key: None,
@@ -8246,6 +8295,7 @@ mod tests {
             .map(|&doc_id| SearchHit {
                 doc_id,
                 score: 1.0,
+                distance: None,
                 document: None,
             })
             .collect();
@@ -8281,6 +8331,7 @@ mod tests {
                 .map(|&doc_id| SearchHit {
                     doc_id,
                     score: 2.0,
+                    distance: None,
                     document: None,
                 })
                 .collect();
@@ -15888,6 +15939,8 @@ mod tests {
             .resolve_hits(
                 &engine.log.pin(),
                 vec![(a, 2.0), (a, 1.0), (b, 0.5), (a, 0.1)],
+                None,
+                &ahash::AHashMap::new(),
                 &Interrupt::never(),
             )
             .unwrap();

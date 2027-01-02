@@ -93,7 +93,7 @@ impl RescorePlan {
     ///
     /// Returns [`LaurusError::InvalidArgument`] when the window is outside
     /// `1..=RescoreOptions::MAX_WINDOW_SIZE`, the request also sorts by a
-    /// field, the target field is not a multi-vector field, or a text query
+    /// field or a distance, the target field is not a multi-vector field, or a text query
     /// is blank or has no token-level embedder for the field.
     pub(super) fn new(
         schema: &Schema,
@@ -108,10 +108,10 @@ impl RescorePlan {
                 options.window_size
             )));
         }
-        if matches!(sort_by, SortField::Field { .. }) {
+        if !matches!(sort_by, SortField::Score) {
             return Err(invalid(
-                "cannot be combined with sort_by, which orders results by a field instead of \
-                 by score"
+                "cannot be combined with sort_by, which orders results by a field or a distance \
+                 instead of by score"
                     .to_string(),
             ));
         }

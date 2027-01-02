@@ -132,7 +132,8 @@ cargo doc --open
 | `.lexical_min_score(f32)` | Lexical検索の最小スコアしきい値。有限でなければ、検索は `InvalidArgument` で失敗する |
 | `.lexical_timeout_ms(u64)` | Lexical検索のタイムアウト（ミリ秒） |
 | `.lexical_parallel(bool)` | Lexical検索の並列実行を有効化 |
-| `.sort_by(SortField)` | Lexical検索のソート順を設定 |
+| `.sort_by(SortField)` | Lexical検索のソート順を設定。`SortField::Score`（既定）、`SortField::Field { name, order }`、`SortField::Distance { field, center, order }` のどれか（[距離によるソート](../concepts/search/lexical_search.md#距離によるソート)）。Vector の部分がある検索は、`Score` 以外だと `InvalidArgument` で失敗する |
+| `.distance(field, center)` | 各 hit の距離をメートルで返す。`Geo` フィールドは `GeoPoint` から、`Geo3d` フィールドは `GeoEcefPoint` から測る。どの種類の検索でも使える |
 | `.highlight(fields)` | これらの保存済みテキストフィールドに対するハイライトを要求（[ハイライト](./highlighting.md)） |
 | `.highlight_config(HighlightConfig)` | ハイライトに使うタグ・フラグメント・`require_field_match` の設定を指定 |
 | `.vector_score_mode(VectorScoreMode)` | Vector検索のスコア結合モードを設定 |
@@ -169,6 +170,7 @@ cargo doc --open
 | :--- | :--- | :--- |
 | `id` | `String` | 外部ドキュメントID |
 | `score` | `f32` | 関連度スコア（再採点した結果では late interaction のスコア） |
+| `distance` | `Option<f64>` | `.distance()` か距離によるソートを指定したときの、ドキュメントの最も近い点までの距離（メートル）。指定しないときと、点の無いドキュメントでは `None` |
 | `document` | `Option<Document>` | ドキュメント内容（ロードされた場合） |
 | `highlights` | `HashMap<String, Vec<String>>` | `.highlight()` で要求したフィールドごとのハイライト済みフラグメント。未要求またはマッチなしの場合は空（[ハイライト](./highlighting.md)） |
 | `group_key` | `Option<DataValue>` | `.group_by()` を指定したとき、この結果のグループが共有する値。グループ化しない検索と、値のない hit では `None`（[検索結果のグループ化](../concepts/search/result_grouping.md)） |
