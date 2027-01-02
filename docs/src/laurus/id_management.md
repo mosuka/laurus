@@ -7,7 +7,7 @@ Laurus identifies a document by two IDs: the external ID that the application gi
 The External ID is a **logical identifier** used by users and applications to identify a document.
 
 - **Type**: `String`
-- **Role**: You can use any non-empty string, such as UUIDs, URLs, or database primary keys. Do not use an empty string: it is not indexed, so the document cannot be replaced, read or deleted by it.
+- **Role**: You can use any non-empty string, such as UUIDs, URLs, or database primary keys. An empty string is refused: writing, reading or deleting a document with one fails with `LaurusError::InvalidArgument`.
 - **Storage**: Kept in the reserved system field `_id`, which is indexed in the Lexical Index and stored with the document.
 - **Updates**: `put_document` deletes every document that has the same external ID, then adds the new one (upsert).
 - **Chunks**: `add_document` adds a document without deleting the others, so several documents, such as the chunks of one long text, can share an external ID.

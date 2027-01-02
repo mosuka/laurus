@@ -314,7 +314,7 @@ rpc PutDocument(PutDocumentRequest) returns (PutDocumentResponse);
 
 | Field | Type | Required | Description |
 | :--- | :--- | :--- | :--- |
-| `id` | `string` | Yes | External document ID |
+| `id` | `string` | Yes | External document ID. An empty one is rejected with `INVALID_ARGUMENT` |
 | `document` | `Document` | Yes | Document content |
 
 **Document structure:**
@@ -390,7 +390,7 @@ message PutDocumentsResponse {
 }
 ```
 
-The call fails fast at the first entry that cannot be applied. Already-applied entries are **not** rolled back — they are durable at the next commit — and the error status message carries the failing position, its ID, and the applied count, so retrying the batch (or its suffix) is idempotent. A batch that fails on a caller mistake (e.g. a schema violation) returns `INVALID_ARGUMENT`; storage failures return `INTERNAL`.
+The call fails fast at the first entry that cannot be applied. Already-applied entries are **not** rolled back — they are durable at the next commit — and the error status message carries the failing position, its ID, and the applied count, so retrying the batch (or its suffix) is idempotent. A batch that fails on a caller mistake (e.g. a schema violation or an empty ID) returns `INVALID_ARGUMENT`; storage failures return `INTERNAL`.
 
 ### `AddDocuments`
 
@@ -414,7 +414,7 @@ rpc GetDocuments(GetDocumentsRequest) returns (GetDocumentsResponse);
 
 | Field | Type | Required | Description |
 | :--- | :--- | :--- | :--- |
-| `id` | `string` | Yes | External document ID |
+| `id` | `string` | Yes | External document ID. An empty one is rejected with `INVALID_ARGUMENT` |
 
 **Response fields:**
 
@@ -424,7 +424,7 @@ rpc GetDocuments(GetDocumentsRequest) returns (GetDocumentsResponse);
 
 ### `DeleteDocuments`
 
-Delete all documents matching the given external ID.
+Delete all documents matching the given external ID. An empty ID is rejected with `INVALID_ARGUMENT`.
 
 ```protobuf
 rpc DeleteDocuments(DeleteDocumentsRequest) returns (DeleteDocumentsResponse);

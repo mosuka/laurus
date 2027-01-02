@@ -310,7 +310,7 @@ rpc PutDocument(PutDocumentRequest) returns (PutDocumentResponse);
 
 | フィールド | 型 | 必須 | 説明 |
 | :--- | :--- | :--- | :--- |
-| `id` | `string` | はい | 外部ドキュメント ID |
+| `id` | `string` | はい | 外部ドキュメント ID。空の ID は `INVALID_ARGUMENT` で拒否されます |
 | `document` | `Document` | はい | ドキュメントの内容 |
 
 **Document 構造:**
@@ -386,7 +386,7 @@ message PutDocumentsResponse {
 }
 ```
 
-適用できない最初のエントリで fail-fast します。適用済みエントリはロールバック**されず**（次のコミットで永続化）、エラーステータスのメッセージに失敗位置・その ID・適用済み件数が含まれるため、バッチ（またはその suffix）の再試行は冪等です。呼び出し側の誤り（スキーマ違反など）で失敗したバッチは `INVALID_ARGUMENT`、ストレージ障害は `INTERNAL` を返します。
+適用できない最初のエントリで fail-fast します。適用済みエントリはロールバック**されず**（次のコミットで永続化）、エラーステータスのメッセージに失敗位置・その ID・適用済み件数が含まれるため、バッチ（またはその suffix）の再試行は冪等です。呼び出し側の誤り（スキーマ違反や空の ID など）で失敗したバッチは `INVALID_ARGUMENT`、ストレージ障害は `INTERNAL` を返します。
 
 ### `AddDocuments`
 
@@ -410,7 +410,7 @@ rpc GetDocuments(GetDocumentsRequest) returns (GetDocumentsResponse);
 
 | フィールド | 型 | 必須 | 説明 |
 | :--- | :--- | :--- | :--- |
-| `id` | `string` | はい | 外部ドキュメント ID |
+| `id` | `string` | はい | 外部ドキュメント ID。空の ID は `INVALID_ARGUMENT` で拒否されます |
 
 **レスポンスフィールド:**
 
@@ -420,7 +420,7 @@ rpc GetDocuments(GetDocumentsRequest) returns (GetDocumentsResponse);
 
 ### `DeleteDocuments`
 
-指定された外部 ID に一致するすべてのドキュメントを削除します。
+指定された外部 ID に一致するすべてのドキュメントを削除します。空の ID は `INVALID_ARGUMENT` で拒否されます。
 
 ```protobuf
 rpc DeleteDocuments(DeleteDocumentsRequest) returns (DeleteDocumentsResponse);
