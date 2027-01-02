@@ -10,8 +10,8 @@ use laurus::lexical::span::{SpanQueryBuilder, SpanQueryWrapper};
 use laurus::lexical::{
     BooleanQuery, DateTimeRangeQuery, FuzzyQuery, Geo3dBoundingBoxQuery, Geo3dDistanceQuery,
     Geo3dNearestQuery, Geo3dPolygon, Geo3dPolygonQuery, Geo3dPolyline, Geo3dPolylineQuery,
-    GeoBoundingBoxQuery, GeoDistanceQuery, GeoPolygonQuery, GeoPolylineQuery, NumericRangeQuery,
-    PhraseQuery, TermQuery, WildcardQuery,
+    GeoBoundingBoxQuery, GeoDistanceQuery, GeoNearestQuery, GeoPoint, GeoPolygonQuery,
+    GeoPolylineQuery, NumericRangeQuery, PhraseQuery, TermQuery, WildcardQuery,
 };
 use laurus::vector::Vector;
 use laurus::vector::store::request::QueryVector;
@@ -29,8 +29,9 @@ use crate::errors::laurus_err;
 /// Extract a Laurus lexical query from an arbitrary Ruby value.
 ///
 /// Supports: `TermQuery`, `PhraseQuery`, `FuzzyQuery`, `WildcardQuery`,
-/// `NumericRangeQuery`, `GeoDistanceQuery`, `GeoBoundingBoxQuery`, `Geo3dDistanceQuery`,
-/// `Geo3dBoundingBoxQuery`, `Geo3dNearestQuery`, `BooleanQuery`, `SpanQuery`.
+/// `NumericRangeQuery`, `GeoDistanceQuery`, `GeoBoundingBoxQuery`, `GeoNearestQuery`,
+/// `Geo3dDistanceQuery`, `Geo3dBoundingBoxQuery`, `Geo3dNearestQuery`, `BooleanQuery`,
+/// `SpanQuery`.
 ///
 /// # Arguments
 ///
@@ -74,6 +75,9 @@ pub fn extract_lexical_query(value: Value) -> Result<Box<dyn laurus::lexical::Qu
         return q
             .build()
             .map_err(|e| Error::new(ruby.exception_arg_error(), e.to_string()));
+    }
+    if let Ok(q) = <&RbGeoNearestQuery>::try_convert(value) {
+        return Ok(Box::new(q.query.clone()));
     }
     if let Ok(q) = <&RbGeoPolygonQuery>::try_convert(value) {
         return Ok(Box::new(q.query.clone()));
@@ -660,6 +664,69 @@ impl RbGeoBoundingBoxQuery {
             self.max_lat,
             self.max_lon,
         )?))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GeoNearestQuery
+// ---------------------------------------------------------------------------
+
+/// K-nearest-neighbours query over a `Geo` field
+/// (`Laurus::GeoNearestQuery`), as `geo_nearest` in the DSL.
+///
+/// In a `BooleanQuery`, matches the `k` nearest of the documents that match
+/// its other `must` clauses and none of its `must_not` clauses; a `should`
+/// clause beside a `must` one does not narrow them. The distance is along
+/// the surface, and a hit `d` meters away scores `1 / (1 + d / 1000)`.
+#[magnus::wrap(class = "Laurus::GeoNearestQuery")]
+pub struct RbGeoNearestQuery {
+    pub query: GeoNearestQuery,
+}
+
+impl RbGeoNearestQuery {
+    /// Create a k-nearest-neighbours query.
+    ///
+    /// # Arguments
+    ///
+    /// * `args` - Positional and keyword arguments:
+    ///   - `field` (String): Geo field name.
+    ///   - `lat`, `lon` (Float): Center latitude and longitude.
+    ///   - `k` (Integer): Number of nearest neighbours to return: the
+    ///     nearest of the documents that match the clauses beside the query.
+    ///   - `max_radius_m:` (Float, optional): The largest distance of a
+    ///     match in meters (default: any distance).
+    ///
+    /// # Errors
+    ///
+    /// Raises `ArgumentError` if the latitude or longitude is out of range.
+    fn k_nearest(args: &[Value]) -> Result<Self, Error> {
+        let args = scan_args::<(String, f64, f64, u32), (), (), (), RHash, ()>(args)?;
+        let (field, lat, lon, k) = args.required;
+        // `Option<Option<f64>>`: an explicit `nil` keeps the default, as
+        // leaving the keyword out does (Issue #1616).
+        let kwargs =
+            get_kwargs::<_, (), (Option<Option<f64>>,), ()>(args.keywords, &[], &["max_radius_m"])?;
+        let (max_radius_m,) = kwargs.optional;
+        let center = GeoPoint::try_new(lat, lon).map_err(|e| {
+            let ruby = Ruby::get().expect("called from Ruby thread");
+            Error::new(ruby.exception_arg_error(), e.to_string())
+        })?;
+        let mut query = GeoNearestQuery::new(field, center, k as usize);
+        if let Some(radius) = max_radius_m.flatten() {
+            query = query.with_max_radius(radius);
+        }
+        Ok(Self { query })
+    }
+
+    fn inspect(&self) -> String {
+        let center = self.query.center();
+        format!(
+            "GeoNearestQuery.k_nearest(field='{}', lat={}, lon={}, k={})",
+            self.query.field(),
+            center.lat,
+            center.lon,
+            self.query.k()
+        )
     }
 }
 
@@ -1498,6 +1565,15 @@ pub fn define(ruby: &Ruby, module: &RModule) -> Result<(), Error> {
         magnus::method!(RbGeoBoundingBoxQuery::inspect, 0),
     )?;
     geo_bbox_q.define_method("to_s", magnus::method!(RbGeoBoundingBoxQuery::inspect, 0))?;
+
+    // GeoNearestQuery
+    let geo_near = module.define_class("GeoNearestQuery", ruby.class_object())?;
+    geo_near.define_singleton_method(
+        "k_nearest",
+        magnus::function!(RbGeoNearestQuery::k_nearest, -1),
+    )?;
+    geo_near.define_method("inspect", magnus::method!(RbGeoNearestQuery::inspect, 0))?;
+    geo_near.define_method("to_s", magnus::method!(RbGeoNearestQuery::inspect, 0))?;
 
     // Geo3dDistanceQuery
     let g3d_dist = module.define_class("Geo3dDistanceQuery", ruby.class_object())?;

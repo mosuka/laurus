@@ -444,6 +444,32 @@ Error: Index.search: unknown field `size` in spellCorrection, expected one of `f
 Error: Invalid argument: spell_correction: num_sug must be 1 or more, got 0
 ```
 
+#### `searchGeoNearest(field, lat, lon, k, limit?, offset?, maxRadiusM?)`
+
+`Geo` フィールドへの k 最近傍検索で、[クエリ DSL](../concepts/query_dsl.md) の
+`geo_nearest` と同じです（Issue #2142）。`(lat, lon)` に最も近い `k` 件を返します。
+`maxRadiusM` メートルより遠いドキュメントは返しません。`d` メートル離れた
+ドキュメントの点数は `1 / (1 + d / 1000)` です。緯度か経度が範囲外のときは
+reject します。
+
+- **引数:**
+  - `field` (string) -- Geo フィールド名
+  - `lat`, `lon` (number) -- 中心の緯度と経度
+  - `k` (number) -- 返す近傍件数
+  - `limit`, `offset` (number, 省略可)
+  - `maxRadiusM` (number, 省略可) -- ヒットの最大の距離（メートル）
+- **戻り値:** `Promise<SearchResponse>`（`totalHits` なし）
+
+ほかの句に合うドキュメントの中から近い順に選ぶときは、`search` のクエリで
+`geo_nearest` をその句と並べます（[どの句が効くか](../concepts/search/lexical_search.md#geonearestquery)）。
+
+```javascript
+// 東京駅に近い 10 件
+await index.searchGeoNearest("location", 35.6812, 139.7671, 10);
+// 東京駅に近いカフェ 10 件
+await index.search("+category:cafe +location:geo_nearest(35.6812, 139.7671, 10)", 10);
+```
+
 #### `searchGeoPolygon(field, exterior, holes?, limit?, offset?)`
 
 `Geo` フィールドへの多角形の検索で、[クエリ DSL](../concepts/query_dsl.md) の
@@ -931,11 +957,11 @@ term frequency を増やします）します。値は真偽値の配列とし�
 スコアはドキュメント内で最も近いポイントで決まります。詳細は
 [Geo3d の概念](../concepts/geo3d.md) を参照。`docValues` は上記を参照。
 
-WASM バインディングは `GeoPolygonQuery` / `GeoPolylineQuery` /
+WASM バインディングは `GeoNearestQuery` / `GeoPolygonQuery` / `GeoPolylineQuery` /
 `Geo3dDistanceQuery` / `Geo3dBoundingBoxQuery` / `Geo3dNearestQuery` /
 `Geo3dPolylineQuery` / `Geo3dPolygonQuery` を JS クラスとして公開していません
 （wasm-bindgen は `dyn Query` トレイトオブジェクトを公開できないため）。代わりに上記の
-`Index.searchGeoPolygon` / `Index.searchGeoPolyline` /
+`Index.searchGeoNearest` / `Index.searchGeoPolygon` / `Index.searchGeoPolyline` /
 `Index.searchGeo3dDistance` / `Index.searchGeo3dBoundingBox` /
 `Index.searchGeo3dNearest` / `Index.searchGeo3dPolyline` /
 `Index.searchGeo3dPolygon` メソッドを使用して

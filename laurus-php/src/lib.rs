@@ -71,6 +71,7 @@ pub fn get_module(module: ModuleBuilder) -> ModuleBuilder {
         .class::<query::PhpDateTimeRangeQuery>()
         .class::<query::PhpGeoDistanceQuery>()
         .class::<query::PhpGeoBoundingBoxQuery>()
+        .class::<query::PhpGeoNearestQuery>()
         .class::<query::PhpGeoPolygonQuery>()
         .class::<query::PhpGeoPolylineQuery>()
         .class::<query::PhpGeo3dDistanceQuery>()

@@ -696,6 +696,38 @@ GeoBoundingBoxQuery.withinBoundingBox(
 ±180° を通って `maxLon` までの範囲です（GeoJSON、RFC 7946 と同じ規約）。端がちょうど
 ±180° のときは、もう一方の符号で保存された点にもマッチします。
 
+### GeoNearestQuery
+
+```typescript
+GeoNearestQuery.kNearest(
+  field: string, lat: number, lon: number,
+  k: number,
+  maxRadiusM?: number,
+): GeoNearestQuery
+```
+
+`Geo` フィールドへの k 最近傍検索で、[クエリ DSL](../concepts/query_dsl.md) の
+`geo_nearest` と同じです（Issue #2142）。`(lat, lon)` に最も近い `k` 件を返します。
+Boolean クエリでほかの句と並べると、それらの句に合うドキュメントの中から選びます
+（[どの句が効くか](../concepts/search/lexical_search.md#geonearestquery)）。
+`maxRadiusM` メートルより遠いドキュメントは返しません。`d` メートル離れた
+ドキュメントの点数は `1 / (1 + d / 1000)` です。
+
+緯度か経度が範囲外のときと、`k` が 0 から 4294967295 までの整数でないときは、
+クエリを作る時点で例外を投げます。
+
+```javascript
+// 東京駅に近いカフェ 10 件。5 km より遠いものは含まない
+const bq = new BooleanQuery();
+bq.mustTerm(new TermQuery("category", "cafe"));
+bq.mustGeoNearest(
+  GeoNearestQuery.kNearest("location", 35.6812, 139.7671, 10, 5_000.0),
+);
+const req = new SearchRequest({ limit: 10 });
+req.setLexicalBoolean(bq);
+const { results } = await index.searchWithRequest(req);
+```
+
 ### GeoPolygonQuery
 
 ```typescript
@@ -849,7 +881,7 @@ class BooleanQuery {
   constructor();
   // 各クエリタイプ X について（X は次のいずれか）:
   //   { Term, Phrase, Fuzzy, Wildcard, NumericRange, DateTimeRange,
-  //     GeoDistance, GeoBoundingBox, GeoPolygon, GeoPolyline,
+  //     GeoDistance, GeoBoundingBox, GeoNearest, GeoPolygon, GeoPolyline,
   //     Geo3dDistance, Geo3dBoundingBox, Geo3dNearest, Geo3dPolyline,
   //     Geo3dPolygon, Boolean, Span }
   mustX(query: X): void;
@@ -863,8 +895,8 @@ MUST / SHOULD / MUST_NOT 句による複合ブーリアンクエリ。各句は�
 `mustTerm(new TermQuery("body", "rust"))` や
 `shouldGeo3dNearest(Geo3dNearestQuery.kNearest(...))`。
 
-Node.js バインディングは多態 `must(query)` ではなく 51 個の per-type メソッド
-（17 クエリタイプ × 3 極性）を公開しています。これは `js_name` を上書きした
+Node.js バインディングは多態 `must(query)` ではなく 54 個の per-type メソッド
+（18 クエリタイプ × 3 極性）を公開しています。これは `js_name` を上書きした
 クラスに対する `napi-derive` の `Either<&T, ...>` 引数バリデーションの制限を
 回避するためです。
 
@@ -982,17 +1014,16 @@ highlight: null })` は `new SearchRequest({})` と同じです。options、`hig
 ### Lexical セッター（per-type）
 
 `X` を `{ Term, Phrase, Fuzzy, Wildcard, NumericRange, DateTimeRange,
-GeoDistance, GeoBoundingBox, GeoPolygon, GeoPolyline, Geo3dDistance,
-Geo3dBoundingBox, Geo3dNearest, Geo3dPolyline, Geo3dPolygon, Boolean,
-Span }` の各クエリタイプ
-として、以下のメソッドが公開されています:
+GeoDistance, GeoBoundingBox, GeoNearest, GeoPolygon, GeoPolyline,
+Geo3dDistance, Geo3dBoundingBox, Geo3dNearest, Geo3dPolyline, Geo3dPolygon,
+Boolean, Span }` の各クエリタイプとして、以下のメソッドが公開されています:
 
 | メソッド | 説明 |
 | :--- | :--- |
 | `setLexicalX(query: X)` | 明示的なハイブリッドリクエストの Lexical コンポーネントを設定。 |
 | `setFilterX(query: X)` | スコアリング後のフィルタコンポーネントを設定。 |
 
-合計 34 個の per-type セッター（17 lexical + 17 filter）に加え、上記の DSL /
+合計 36 個の per-type セッター（18 lexical + 18 filter）に加え、上記の DSL /
 ベクトル / フュージョンセッターが利用可能です。例:
 `setLexicalNumericRange(q)` / `setFilterNumericRange(q)`、
 `setLexicalDateTimeRange(q)` / `setFilterDateTimeRange(q)`。

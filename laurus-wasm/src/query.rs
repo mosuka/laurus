@@ -1,15 +1,15 @@
 //! The queries the WASM search methods build from their arguments.
 //!
 //! JavaScript has no query classes: `Index.search` takes the query DSL, and
-//! the other search methods (`searchTerm`, `searchDateTimeRange`, the
-//! polygon and polyline searches, the Geo3d searches, `searchVector` and
-//! `searchVectorText`) build one of these.
+//! the other search methods (`searchTerm`, `searchDateTimeRange`,
+//! `searchGeoNearest`, the polygon and polyline searches, the Geo3d searches,
+//! `searchVector` and `searchVectorText`) build one of these.
 
 use laurus::GeoEcefPoint;
 use laurus::lexical::{
     DateTimeRangeQuery, Geo3dBoundingBoxQuery, Geo3dDistanceQuery, Geo3dNearestQuery, Geo3dPolygon,
-    Geo3dPolygonQuery, Geo3dPolyline, Geo3dPolylineQuery, GeoPolygonQuery, GeoPolylineQuery,
-    TermQuery,
+    Geo3dPolygonQuery, Geo3dPolyline, Geo3dPolylineQuery, GeoNearestQuery, GeoPolygonQuery,
+    GeoPolylineQuery, TermQuery,
 };
 use laurus::vector::Vector;
 use laurus::vector::store::request::QueryVector;
@@ -31,6 +31,7 @@ pub enum JsQuery {
     Geo3dDistanceQuery(JsGeo3dDistanceQuery),
     Geo3dBoundingBoxQuery(JsGeo3dBoundingBoxQuery),
     Geo3dNearestQuery(JsGeo3dNearestQuery),
+    GeoNearestQuery(GeoNearestQuery),
     GeoPolygonQuery(GeoPolygonQuery),
     GeoPolylineQuery(GeoPolylineQuery),
     Geo3dPolylineQuery(Geo3dPolylineQuery),
@@ -57,6 +58,7 @@ pub fn extract_lexical_query(query: &JsQuery) -> Result<Box<dyn laurus::lexical:
             q.build().map_err(|e| JsValue::from_str(&e.to_string()))
         }
         JsQuery::Geo3dNearestQuery(q) => Ok(q.build()),
+        JsQuery::GeoNearestQuery(q) => Ok(Box::new(q.clone())),
         JsQuery::GeoPolygonQuery(q) => Ok(Box::new(q.clone())),
         JsQuery::GeoPolylineQuery(q) => Ok(Box::new(q.clone())),
         JsQuery::Geo3dPolylineQuery(q) => Ok(Box::new(q.clone())),

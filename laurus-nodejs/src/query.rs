@@ -8,8 +8,8 @@ use laurus::lexical::span::{SpanQueryBuilder, SpanQueryWrapper};
 use laurus::lexical::{
     BooleanQuery, DateTimeRangeQuery, FuzzyQuery, Geo3dBoundingBoxQuery, Geo3dDistanceQuery,
     Geo3dNearestQuery, Geo3dPolygon, Geo3dPolygonQuery, Geo3dPolyline, Geo3dPolylineQuery,
-    GeoBoundingBoxQuery, GeoDistanceQuery, GeoPolygonQuery, GeoPolylineQuery, NumericRangeQuery,
-    NumericType, PhraseQuery, TermQuery, WildcardQuery,
+    GeoBoundingBoxQuery, GeoDistanceQuery, GeoNearestQuery, GeoPoint, GeoPolygonQuery,
+    GeoPolylineQuery, NumericRangeQuery, NumericType, PhraseQuery, TermQuery, WildcardQuery,
 };
 use laurus::vector::Vector;
 use laurus::vector::store::request::QueryVector;
@@ -54,6 +54,7 @@ pub fn extract_lexical_query(query: &JsQuery) -> Result<Box<dyn laurus::lexical:
         JsQuery::GeoBoundingBoxQuery(q) => q
             .build()
             .map_err(|e| napi::Error::from_reason(e.to_string())),
+        JsQuery::GeoNearestQuery(q) => Ok(Box::new(q.query.clone())),
         JsQuery::GeoPolygonQuery(q) => Ok(Box::new(q.query.clone())),
         JsQuery::GeoPolylineQuery(q) => Ok(Box::new(q.query.clone())),
         JsQuery::Geo3dPolylineQuery(q) => Ok(Box::new(q.query.clone())),
@@ -121,6 +122,7 @@ pub enum JsQuery {
     DateTimeRangeQuery(JsDateTimeRangeQuery),
     GeoDistanceQuery(JsGeoDistanceQuery),
     GeoBoundingBoxQuery(JsGeoBoundingBoxQuery),
+    GeoNearestQuery(JsGeoNearestQuery),
     GeoPolygonQuery(JsGeoPolygonQuery),
     GeoPolylineQuery(JsGeoPolylineQuery),
     Geo3dDistanceQuery(JsGeo3dDistanceQuery),
@@ -588,6 +590,73 @@ impl JsGeoBoundingBoxQuery {
             self.max_lat,
             self.max_lon,
         )?))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GeoNearestQuery
+// ---------------------------------------------------------------------------
+
+/// Matches the `k` documents with a point of a `Geo` field nearest to a
+/// point, as `geo_nearest` in the DSL does.
+///
+/// In a `BooleanQuery`, the `k` nearest of the documents that match its
+/// other MUST clauses and none of its MUST_NOT clauses; a SHOULD clause
+/// beside a MUST one does not narrow them. The distance is along the
+/// surface, and a hit `d` meters away scores `1 / (1 + d / 1000)`.
+///
+/// ## Example
+///
+/// ```javascript
+/// const { BooleanQuery, GeoNearestQuery, TermQuery } = require("laurus-nodejs");
+///
+/// // The 10 cafes nearest to Tokyo Station, none farther than 5 km
+/// const bq = new BooleanQuery();
+/// bq.mustTerm(new TermQuery("category", "cafe"));
+/// bq.mustGeoNearest(
+///   GeoNearestQuery.kNearest("location", 35.6812, 139.7671, 10, 5_000.0),
+/// );
+/// ```
+#[derive(Clone)]
+#[napi(js_name = "GeoNearestQuery")]
+pub struct JsGeoNearestQuery {
+    pub(crate) query: GeoNearestQuery,
+}
+
+#[napi]
+impl JsGeoNearestQuery {
+    /// Create a k-nearest-neighbours query.
+    ///
+    /// # Arguments
+    ///
+    /// * `field` - Geo field name.
+    /// * `lat` - Center latitude.
+    /// * `lon` - Center longitude.
+    /// * `k` - Number of nearest neighbours to return: the nearest of the
+    ///   documents that match the clauses beside the query.
+    /// * `max_radius_m` - The largest distance of a match in meters (default:
+    ///   any distance). Optional.
+    ///
+    /// # Errors
+    ///
+    /// Throws an `InvalidArg` error if `k` is not an integer from 0 to
+    /// 4294967295, or the latitude or longitude is out of range.
+    #[napi(factory)]
+    pub fn k_nearest(
+        field: String,
+        lat: f64,
+        lon: f64,
+        k: f64,
+        max_radius_m: Option<f64>,
+    ) -> Result<Self> {
+        let k = unsigned_param("GeoNearestQuery.kNearest", "k", k)?;
+        let center = GeoPoint::try_new(lat, lon)
+            .map_err(|e| napi::Error::new(Status::InvalidArg, e.to_string()))?;
+        let mut query = GeoNearestQuery::new(field, center, k as usize);
+        if let Some(radius) = max_radius_m {
+            query = query.with_max_radius(radius);
+        }
+        Ok(Self { query })
     }
 }
 
@@ -1176,6 +1245,12 @@ impl JsBooleanQuery {
         self.musts.push(JsQuery::GeoBoundingBoxQuery(query.clone()));
     }
 
+    /// Add a MUST clause from a [`JsGeoNearestQuery`].
+    #[napi]
+    pub fn must_geo_nearest(&mut self, query: &JsGeoNearestQuery) {
+        self.musts.push(JsQuery::GeoNearestQuery(query.clone()));
+    }
+
     /// Add a MUST clause from a [`JsGeo3dDistanceQuery`].
     #[napi(js_name = "mustGeo3dDistance")]
     pub fn must_geo3d_distance(&mut self, query: &JsGeo3dDistanceQuery) {
@@ -1279,6 +1354,12 @@ impl JsBooleanQuery {
     pub fn should_geo_bounding_box(&mut self, query: &JsGeoBoundingBoxQuery) {
         self.shoulds
             .push(JsQuery::GeoBoundingBoxQuery(query.clone()));
+    }
+
+    /// Add a SHOULD clause from a [`JsGeoNearestQuery`].
+    #[napi]
+    pub fn should_geo_nearest(&mut self, query: &JsGeoNearestQuery) {
+        self.shoulds.push(JsQuery::GeoNearestQuery(query.clone()));
     }
 
     /// Add a SHOULD clause from a [`JsGeo3dDistanceQuery`].
@@ -1388,6 +1469,12 @@ impl JsBooleanQuery {
     pub fn must_not_geo_bounding_box(&mut self, query: &JsGeoBoundingBoxQuery) {
         self.must_nots
             .push(JsQuery::GeoBoundingBoxQuery(query.clone()));
+    }
+
+    /// Add a MUST_NOT clause from a [`JsGeoNearestQuery`].
+    #[napi]
+    pub fn must_not_geo_nearest(&mut self, query: &JsGeoNearestQuery) {
+        self.must_nots.push(JsQuery::GeoNearestQuery(query.clone()));
     }
 
     /// Add a MUST_NOT clause from a [`JsGeo3dDistanceQuery`].

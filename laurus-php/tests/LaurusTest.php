@@ -400,6 +400,8 @@ class LaurusTest extends TestCase
             "FuzzyQuery: maxEdits" => fn(int $v) => new Laurus\FuzzyQuery("title", "rast", $v),
             "Geo3dNearestQuery::kNearest: k" =>
                 fn(int $v) => Laurus\Geo3dNearestQuery::kNearest("position", 0.0, 0.0, 0.0, $v),
+            "GeoNearestQuery::kNearest: k" =>
+                fn(int $v) => Laurus\GeoNearestQuery::kNearest("location", 0.0, 0.0, $v),
             "SpanQuery::near: slop" => fn(int $v) => Laurus\SpanQuery::near("body", ["quick", "fox"], $v),
             "SpanQuery::nearSpans: slop" => fn(int $v) => Laurus\SpanQuery::nearSpans("body", [$term, $term], $v),
             "SpanQuery::within: distance" => fn(int $v) => Laurus\SpanQuery::within("body", $term, $term, $v),
@@ -1132,6 +1134,154 @@ class LaurusTest extends TestCase
         };
         $this->assertEquals(["tokyo_skytree", "tokyo_tower"], $ids(50000.0));
         $this->assertEquals(["mt_fuji", "tokyo_skytree", "tokyo_tower"], $ids(10000000.0));
+    }
+
+    // ── Nearest points of a Geo field (Issue #2142) ──────────────────────
+    //
+    // The two places nearest to (10, 30) are bars, so that the nearest cafes
+    // are found only among the cafes. "mirror" is at the center with its
+    // latitude and longitude swapped. How far each place is from the center
+    // is in the comment, in meters.
+
+    private const GEO_NEAREST_PLACES = [
+        "bar_near" => ["bar", 10.001, 30.0], // 111
+        "bar_next" => ["bar", 10.0, 30.002], // 219
+        "cafe_closed" => ["cafe closed", 10.003, 30.0], // 334
+        "cafe_near" => ["cafe", 10.0, 30.004], // 438
+        "cafe_next" => ["cafe", 10.005, 30.0], // 556
+        "cafe_far" => ["cafe", 10.1, 30.0], // 11,119
+        "mirror" => ["cafe", 30.0, 10.0],
+    ];
+
+    private function createGeoNearestIndex(): Laurus\Index
+    {
+        $schema = new Laurus\Schema();
+        $schema->addTextField("kind");
+        $schema->addGeoField("location");
+        $idx = new Laurus\Index(null, $schema);
+        foreach (self::GEO_NEAREST_PLACES as $id => [$kind, $lat, $lon]) {
+            $idx->putDocument($id, ["kind" => $kind, "location" => ["lat" => $lat, "lon" => $lon]]);
+        }
+        $idx->commit();
+        return $idx;
+    }
+
+    private function geoNearest(int $k, ?float $maxRadiusM = null): Laurus\GeoNearestQuery
+    {
+        return Laurus\GeoNearestQuery::kNearest("location", 10.0, 30.0, $k, $maxRadiusM);
+    }
+
+    /** @return string[] the ids of the hits, the best first */
+    private function geoNearestHits(Laurus\Index $idx, object|string $query): array
+    {
+        return array_map(fn ($r) => $r->getId(), $idx->search($query, 20)->getResults());
+    }
+
+    public function testGeoNearestQueryRanksTheNearestFirst(): void
+    {
+        $idx = $this->createGeoNearestIndex();
+        $results = $idx->search($this->geoNearest(3), 20)->getResults();
+        $this->assertSame(
+            ["bar_near", "bar_next", "cafe_closed"],
+            array_map(fn ($r) => $r->getId(), $results)
+        );
+        foreach ([0 => 0.001, 2 => 0.003] as $rank => $degrees) {
+            $km = 6371.0 * deg2rad($degrees);
+            $this->assertEqualsWithDelta(1 / (1 + $km), $results[$rank]->getScore(), 1e-6);
+        }
+    }
+
+    public function testGeoNearestQueryGivesTheHitsOfTheDsl(): void
+    {
+        $idx = $this->createGeoNearestIndex();
+        $dsl = $this->geoNearestHits($idx, "location:geo_nearest(10, 30, 4)");
+        $this->assertSame(["bar_near", "bar_next", "cafe_closed", "cafe_near"], $dsl);
+        $this->assertSame($dsl, $this->geoNearestHits($idx, $this->geoNearest(4)));
+    }
+
+    public function testGeoNearestQueryInABooleanQuery(): void
+    {
+        $idx = $this->createGeoNearestIndex();
+        $cafe = new Laurus\TermQuery("kind", "cafe");
+
+        // `must` and `mustNot` narrow the documents it picks from.
+        $must = new Laurus\BooleanQuery();
+        $must->must($cafe);
+        $must->mustNot(new Laurus\TermQuery("kind", "closed"));
+        $must->must($this->geoNearest(2));
+        $this->assertSame(["cafe_near", "cafe_next"], $this->geoNearestHits($idx, $must));
+
+        // `should` does not.
+        $should = new Laurus\BooleanQuery();
+        $should->should($cafe);
+        $should->must($this->geoNearest(2));
+        $this->assertSame(["bar_near", "bar_next"], $this->geoNearestHits($idx, $should));
+
+        $mustNot = new Laurus\BooleanQuery();
+        $mustNot->must($cafe);
+        $mustNot->mustNot($this->geoNearest(1));
+        $this->assertSame(
+            ["cafe_far", "cafe_near", "cafe_next", "mirror"],
+            $this->idsOf($idx->search($mustNot, 20)->getResults())
+        );
+    }
+
+    public function testGeoNearestQueryAndTheFilterOfARequest(): void
+    {
+        $idx = $this->createGeoNearestIndex();
+        $cafe = new Laurus\TermQuery("kind", "cafe");
+        $hits = function (object $lexical, object $filter) use ($idx): array {
+            $req = new Laurus\SearchRequest(
+                null, // query
+                $lexical, // lexicalQuery
+                null, // vectorQuery
+                $filter, // filterQuery
+                null, // fusion
+                20, // limit
+            );
+            return array_map(fn ($r) => $r->getId(), $idx->search($req)->getResults());
+        };
+        $this->assertSame(["cafe_closed", "cafe_near"], $hits($this->geoNearest(2), $cafe));
+        // As the filter it picks its 3 documents on its own: 2 bars and a cafe.
+        $this->assertSame(["cafe_closed"], $hits($cafe, $this->geoNearest(3)));
+    }
+
+    public function testGeoNearestQueryWithMaxRadius(): void
+    {
+        $idx = $this->createGeoNearestIndex();
+        $all = array_keys(self::GEO_NEAREST_PLACES);
+        $this->assertSame(["bar_near", "bar_next"], $this->geoNearestHits($idx, $this->geoNearest(10, 300.0)));
+        $this->assertSame($all, $this->geoNearestHits($idx, $this->geoNearest(10, null)));
+        $this->assertSame(
+            $all,
+            $this->geoNearestHits($idx, Laurus\GeoNearestQuery::kNearest("location", 10.0, 30.0, 10))
+        );
+    }
+
+    public function testGeoNearestQueryRejectsAnInvalidCenterWhenBuilt(): void
+    {
+        foreach ([
+            [95.0, 0.0, "latitude: 95"],
+            [0.0, -181.0, "longitude: -181"],
+            [NAN, 0.0, "latitude: NaN"],
+        ] as [$lat, $lon, $message]) {
+            $thrown = null;
+            try {
+                Laurus\GeoNearestQuery::kNearest("location", $lat, $lon, 10);
+            } catch (\Throwable $e) {
+                $thrown = $e;
+            }
+            $this->assertInstanceOf(\ValueError::class, $thrown, $message);
+            $this->assertStringContainsString($message, $thrown->getMessage());
+        }
+    }
+
+    public function testGeoNearestQueryToString(): void
+    {
+        $this->assertSame(
+            "GeoNearestQuery.kNearest(field='location', lat=10, lon=30, k=5)",
+            (string) $this->geoNearest(5)
+        );
     }
 
     // ── Polygons and polylines (Issue #1596) ─────────────────────────────

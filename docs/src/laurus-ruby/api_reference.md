@@ -626,6 +626,33 @@ With `min_lon > max_lon` the box crosses the antimeridian (±180°): it runs eas
 from `min_lon` through ±180° to `max_lon`, as in GeoJSON (RFC 7946). An edge on
 exactly ±180° also matches points stored with the other sign.
 
+### GeoNearestQuery
+
+```ruby
+Laurus::GeoNearestQuery.k_nearest(
+  field, lat, lon, k,
+  max_radius_m: nil,
+)
+```
+
+k-nearest-neighbour search over a `Geo` field, as `geo_nearest` in the
+[query DSL](../concepts/query_dsl.md) (Issue #2142): the `k` documents closest
+to `(lat, lon)`, of those that match the other clauses of the Boolean query it
+is in ([which ones count](../concepts/search/lexical_search.md#geonearestquery)).
+No document farther than `max_radius_m:` metres matches. A hit `d` metres away
+scores `1 / (1 + d / 1000)`.
+
+Raises `ArgumentError` when the query is built if the latitude or longitude is
+out of range.
+
+```ruby
+# The 10 cafes nearest to Tokyo Station, none farther than 5 km
+q = Laurus::BooleanQuery.new
+q.must(Laurus::TermQuery.new("category", "cafe"))
+q.must(Laurus::GeoNearestQuery.k_nearest("location", 35.6812, 139.7671, 10, max_radius_m: 5_000.0))
+results = index.search(q, limit: 10).results
+```
+
 ### GeoPolygonQuery
 
 ```ruby

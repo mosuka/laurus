@@ -174,6 +174,7 @@ if (Laurus\peek_commit_generation($path) !== $before) {
 | `DateTimeRangeQuery(field, min, max)` | 日時の範囲検索（両端を含む。開いた端は `null`） |
 | `GeoDistanceQuery::withinRadius(field, lat, lon, distanceM)` | 地理的距離検索（半径指定。距離はメートル） |
 | `GeoBoundingBoxQuery::withinBoundingBox(field, minLat, minLon, maxLat, maxLon)` | 地理的バウンディングボックス検索 |
+| `GeoNearestQuery::kNearest(field, lat, lon, k)` | 地理的な k 最近傍検索 |
 | `GeoPolygonQuery::withinPolygon(field, exterior, holes)` | 地理的な多角形の検索（穴を持てる）。頂点は `['lat' => ..., 'lon' => ...]` |
 | `GeoPolylineQuery::withinDistance(field, vertices, distanceM)` | 地理的な折れ線からの距離の検索 |
 | `Geo3dDistanceQuery::withinSphere(field, x, y, z, distanceM)` | 3D ECEF 球距離検索 |

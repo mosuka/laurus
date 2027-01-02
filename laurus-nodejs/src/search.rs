@@ -8,9 +8,9 @@ use crate::option_keys::{Checked, OptionKeys};
 use crate::query::{
     JsBooleanQuery, JsDateTimeRangeQuery, JsFuzzyQuery, JsGeo3dBoundingBoxQuery,
     JsGeo3dDistanceQuery, JsGeo3dNearestQuery, JsGeo3dPolygonQuery, JsGeo3dPolylineQuery,
-    JsGeoBoundingBoxQuery, JsGeoDistanceQuery, JsGeoPolygonQuery, JsGeoPolylineQuery,
-    JsNumericRangeQuery, JsPhraseQuery, JsQuery, JsSpanQuery, JsTermQuery, JsVectorQuery,
-    JsVectorQueryInner, JsVectorTextQuery, JsWildcardQuery, extract_lexical_query,
+    JsGeoBoundingBoxQuery, JsGeoDistanceQuery, JsGeoNearestQuery, JsGeoPolygonQuery,
+    JsGeoPolylineQuery, JsNumericRangeQuery, JsPhraseQuery, JsQuery, JsSpanQuery, JsTermQuery,
+    JsVectorQuery, JsVectorQueryInner, JsVectorTextQuery, JsWildcardQuery, extract_lexical_query,
     query_to_lexical_search_query, vector_query_to_search_query,
 };
 use crate::spell_correction::{
@@ -717,6 +717,12 @@ impl JsSearchRequest {
         self.lexical_query = Some(JsQuery::GeoBoundingBoxQuery(query.clone()));
     }
 
+    /// Set a [`JsGeoNearestQuery`] as the lexical clause.
+    #[napi]
+    pub fn set_lexical_geo_nearest(&mut self, query: &JsGeoNearestQuery) {
+        self.lexical_query = Some(JsQuery::GeoNearestQuery(query.clone()));
+    }
+
     /// Set a [`JsGeo3dDistanceQuery`] as the lexical clause.
     #[napi(js_name = "setLexicalGeo3dDistance")]
     pub fn set_lexical_geo3d_distance(&mut self, query: &JsGeo3dDistanceQuery) {
@@ -819,6 +825,12 @@ impl JsSearchRequest {
     #[napi]
     pub fn set_filter_geo_bounding_box(&mut self, query: &JsGeoBoundingBoxQuery) {
         self.filter_query = Some(JsQuery::GeoBoundingBoxQuery(query.clone()));
+    }
+
+    /// Set a [`JsGeoNearestQuery`] as the filter clause.
+    #[napi]
+    pub fn set_filter_geo_nearest(&mut self, query: &JsGeoNearestQuery) {
+        self.filter_query = Some(JsQuery::GeoNearestQuery(query.clone()));
     }
 
     /// Set a [`JsGeo3dDistanceQuery`] as the filter clause.

@@ -31,6 +31,7 @@ use crate::wal::WasmWalSyncPolicy;
 use laurus::embedding::embedder::Embedder;
 use laurus::embedding::per_field::PerFieldEmbedder;
 use laurus::embedding::precomputed::PrecomputedEmbedder;
+use laurus::lexical::{GeoNearestQuery, GeoPoint};
 use laurus::storage::Storage;
 use laurus::storage::memory::{MemoryStorage, MemoryStorageConfig};
 use laurus::{Engine, EngineBuilder};
@@ -995,6 +996,57 @@ impl WasmIndex {
             max_radius_m,
         });
         let request = build_lexical_request(&query, limit, offset)?;
+        let response = self.engine.search(request).await.map_err(laurus_err)?;
+        search_response_to_js(response)
+    }
+
+    /// Search for the documents with a point of a Geo field nearest to a
+    /// point, as `geo_nearest` in the DSL does (Issue #2142).
+    ///
+    /// The distance is along the surface, and a hit `d` meters away scores
+    /// `1 / (1 + d / 1000)`. For the nearest of the documents that match
+    /// other clauses, put `geo_nearest` beside them in the query of `search`.
+    ///
+    /// # Arguments
+    ///
+    /// * `field` - The Geo field name.
+    /// * `lat`, `lon` - Center latitude and longitude.
+    /// * `k` - Number of nearest neighbours to return.
+    /// * `limit` - Maximum number of results (default 10).
+    /// * `offset` - Pagination offset (default 0).
+    /// * `max_radius_m` - The largest distance of a match in meters
+    ///   (default: any distance).
+    ///
+    /// # Returns
+    ///
+    /// A response `{ results }` as `search` returns, without `totalHits`:
+    /// only `search` can ask for a total (Issue #1472).
+    ///
+    /// # Errors
+    ///
+    /// Rejects if `k`, `limit` or `offset` is not an integer from 0 to
+    /// 4294967295, or the latitude or longitude is out of range.
+    #[wasm_bindgen(js_name = "searchGeoNearest")]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn search_geo_nearest(
+        &self,
+        field: String,
+        lat: f64,
+        lon: f64,
+        k: f64,
+        limit: Option<f64>,
+        offset: Option<f64>,
+        max_radius_m: Option<f64>,
+    ) -> Result<JsValue, JsValue> {
+        const CONTEXT: &str = "Index.searchGeoNearest";
+        let k = unsigned_param(CONTEXT, "k", k)?;
+        let (limit, offset) = limit_and_offset(CONTEXT, limit, offset)?;
+        let center = GeoPoint::try_new(lat, lon).map_err(laurus_err)?;
+        let mut query = GeoNearestQuery::new(field, center, k as usize);
+        if let Some(radius) = max_radius_m {
+            query = query.with_max_radius(radius);
+        }
+        let request = build_lexical_request(&JsQuery::GeoNearestQuery(query), limit, offset)?;
         let response = self.engine.search(request).await.map_err(laurus_err)?;
         search_response_to_js(response)
     }
@@ -3130,6 +3182,18 @@ mod tests {
                 .search_geo3d_nearest(n("p"), 0.0, 0.0, 0.0, 1.0, Some(10.0), Some(v), None)
                 .await;
             check(&mut m, "Index.searchGeo3dNearest", "offset", case, result);
+            let result = index
+                .search_geo_nearest(n("g"), 0.0, 0.0, v, None, None, None)
+                .await;
+            check(&mut m, "Index.searchGeoNearest", "k", case, result);
+            let result = index
+                .search_geo_nearest(n("g"), 0.0, 0.0, 1.0, Some(v), None, None)
+                .await;
+            check(&mut m, "Index.searchGeoNearest", "limit", case, result);
+            let result = index
+                .search_geo_nearest(n("g"), 0.0, 0.0, 1.0, Some(10.0), Some(v), None)
+                .await;
+            check(&mut m, "Index.searchGeoNearest", "offset", case, result);
             let triangle = || {
                 plain(serde_json::json!([
                     { "lat": 0.0, "lon": 0.0 },
@@ -3786,6 +3850,146 @@ mod tests {
         let mut ids = ids(js_response);
         ids.sort();
         ids
+    }
+
+    /// Places around (10, 30), the nearest first; "mirror" is at the center
+    /// with its latitude and longitude swapped. The two nearest are bars, so
+    /// that the nearest cafes are found only among the cafes.
+    const GEO_NEAREST_PLACES: [(&str, &str, f64, f64); 7] = [
+        ("bar_near", "bar", 10.001, 30.0),            // 111 m
+        ("bar_next", "bar", 10.0, 30.002),            // 219 m
+        ("cafe_closed", "cafe closed", 10.003, 30.0), // 334 m
+        ("cafe_near", "cafe", 10.0, 30.004),          // 438 m
+        ("cafe_next", "cafe", 10.005, 30.0),          // 556 m
+        ("cafe_far", "cafe", 10.1, 30.0),             // 11,119 m
+        ("mirror", "cafe", 30.0, 10.0),
+    ];
+
+    async fn geo_nearest_index() -> WasmIndex {
+        let mut schema = WasmSchema::new();
+        schema
+            .add_text_field(
+                "kind".to_string(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        schema
+            .add_geo_field("location".to_string(), None, None, None, None)
+            .unwrap();
+        let index = WasmIndex::create(Some(schema), None, None, None)
+            .await
+            .unwrap();
+        for (id, kind, lat, lon) in GEO_NEAREST_PLACES {
+            let doc = plain(serde_json::json!({
+                "kind": kind, "location": { "lat": lat, "lon": lon }
+            }));
+            index.put_document(id.to_string(), doc).await.unwrap();
+        }
+        index.commit().await.unwrap();
+        index
+    }
+
+    /// Issue #2142: the nearest come first, by `1 / (1 + km)`.
+    #[wasm_bindgen_test]
+    async fn the_nearest_of_a_geo_field_come_first() {
+        let index = geo_nearest_index().await;
+        let response = index
+            .search_geo_nearest("location".into(), 10.0, 30.0, 3.0, None, None, None)
+            .await
+            .unwrap();
+        assert!(response_json(response.clone()).get("totalHits").is_none());
+        let hits = scored(response);
+        let ids: Vec<&str> = hits.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, ["bar_near", "bar_next", "cafe_closed"]);
+        for (rank, degrees) in [(0, 0.001_f64), (2, 0.003)] {
+            let expected = 1.0 / (1.0 + 6371.0 * degrees.to_radians());
+            assert!((hits[rank].1 - expected).abs() < 1e-6, "{hits:?}");
+        }
+    }
+
+    /// Issue #2142: `limit` and `offset` page through the `k` nearest, and
+    /// `max_radius_m` leaves out what is farther.
+    #[wasm_bindgen_test]
+    async fn a_geo_nearest_search_takes_a_page_and_a_largest_distance() {
+        let index = geo_nearest_index().await;
+        let search = async |k: f64, limit, offset, max_radius_m| {
+            let response = index
+                .search_geo_nearest(
+                    "location".into(),
+                    10.0,
+                    30.0,
+                    k,
+                    limit,
+                    offset,
+                    max_radius_m,
+                )
+                .await;
+            ids(response.unwrap())
+        };
+        let all: Vec<&str> = GEO_NEAREST_PLACES.iter().map(|(id, ..)| *id).collect();
+        assert_eq!(search(20.0, None, None, None).await, all);
+        assert_eq!(search(4.0, Some(2.0), Some(1.0), None).await, all[1..3]);
+        assert_eq!(search(4.0, None, Some(3.0), None).await, all[3..4]);
+        assert_eq!(search(20.0, None, None, Some(300.0)).await, all[..2]);
+    }
+
+    /// Issue #2142: the DSL gives the same hits, and picks the nearest of
+    /// the documents that match the clauses beside it.
+    #[wasm_bindgen_test]
+    async fn geo_nearest_in_the_dsl() {
+        let index = geo_nearest_index().await;
+        let dsl = async |q: &str| {
+            let response = index
+                .search(
+                    q.to_string(),
+                    Some(20.0),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .await;
+            ids(response.unwrap())
+        };
+        let response = index
+            .search_geo_nearest("location".into(), 10.0, 30.0, 4.0, None, None, None)
+            .await;
+        assert_eq!(
+            dsl("location:geo_nearest(10, 30, 4)").await,
+            ids(response.unwrap())
+        );
+        assert_eq!(
+            dsl("+kind:cafe -kind:closed +location:geo_nearest(10, 30, 2)").await,
+            ["cafe_near", "cafe_next"]
+        );
+    }
+
+    #[wasm_bindgen_test]
+    async fn an_invalid_center_of_a_geo_nearest_search_is_rejected() {
+        let index = geo_nearest_index().await;
+        for (lat, lon, message) in [
+            (95.0, 0.0, "latitude: 95"),
+            (0.0, -181.0, "longitude: -181"),
+            (f64::NAN, 0.0, "latitude: NaN"),
+        ] {
+            let error = index
+                .search_geo_nearest("location".into(), lat, lon, 10.0, None, None, None)
+                .await
+                .unwrap_err();
+            let error = error.as_string().unwrap();
+            assert!(error.contains(message), "{error}");
+        }
     }
 
     #[wasm_bindgen_test]
