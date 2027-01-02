@@ -1651,6 +1651,33 @@ mod tests {
             .expect("highlight options must parse to a JS object")
     }
 
+    /// Issue #2156: a number of 16 or 17 digits came back as its neighbor.
+    #[wasm_bindgen_test]
+    async fn decimals_come_back_exactly() {
+        let prices = [12.968354728526421, 19.070108114860318, -13.953523991325989];
+        let index = WasmIndex::create(None, None, None, None)
+            .await
+            .expect("index creation must succeed");
+        for (i, price) in prices.iter().enumerate() {
+            let document = js_sys::Object::new();
+            js_sys::Reflect::set(&document, &"price".into(), &JsValue::from_f64(*price)).unwrap();
+            index
+                .put_document(i.to_string(), document.into())
+                .await
+                .expect("putDocument must succeed");
+        }
+        index.commit().await.expect("commit must succeed");
+
+        let mut returned = Vec::new();
+        for i in 0..prices.len() {
+            let documents = index.get_documents(i.to_string()).await.unwrap();
+            let document = js_sys::Array::from(&documents).get(0);
+            let price = js_sys::Reflect::get(&document, &"price".into()).unwrap();
+            returned.push(price.as_f64().unwrap());
+        }
+        assert_eq!(returned, prices);
+    }
+
     #[wasm_bindgen_test]
     async fn search_with_highlight_returns_fragments_for_the_requested_field() {
         let index = text_index().await;

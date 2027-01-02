@@ -73,6 +73,17 @@ mod tests {
         assert_eq!(doc.fields.get("views"), Some(&laurus::DataValue::Int64(42)));
     }
 
+    /// Issue #2156: a number of 17 digits used to be read as its neighbor,
+    /// `12.96835472852642`.
+    #[test]
+    fn reads_a_decimal_exactly() {
+        let doc = parse_document_json(r#"{"fields": {"price": 12.968354728526421}}"#).unwrap();
+        assert_eq!(
+            doc.fields.get("price"),
+            Some(&laurus::DataValue::Float64(12.968354728526421))
+        );
+    }
+
     #[test]
     fn rejects_invalid_json_with_context() {
         let err = parse_document_json("{not json").unwrap_err();

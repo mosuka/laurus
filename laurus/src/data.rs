@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::LaurusError;
 
+mod json_f32;
+
 /// Helper for archiving DateTime as micros timestamp (i64)
 pub struct MicroSeconds;
 
@@ -203,7 +205,7 @@ pub enum DataValue {
     Bytes(Vec<u8>, Option<String>),
 
     /// Pre-computed vector.
-    Vector(Vec<f32>),
+    Vector(#[serde(deserialize_with = "json_f32::vector")] Vec<f32>),
 
     /// Date and time in UTC.
     DateTime(#[rkyv(with = MicroSeconds)] chrono::DateTime<chrono::Utc>),
@@ -304,7 +306,7 @@ pub enum DataValue {
     /// Used by fields declared as
     /// [`FieldOption::MultiVector`](crate::vector::core::field::FieldOption::MultiVector).
     /// Every inner vector must have the field's dimension.
-    VectorArray(Vec<Vec<f32>>),
+    VectorArray(#[serde(deserialize_with = "json_f32::vectors")] Vec<Vec<f32>>),
 }
 
 /// What a field of a document in memory takes besides its name and value,

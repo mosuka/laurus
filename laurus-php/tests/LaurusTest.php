@@ -102,6 +102,22 @@ class LaurusTest extends TestCase
         $this->assertCount(1, $docs);
     }
 
+    /** Issue #2156: a number of 16 or 17 digits came back as its neighbor. */
+    public function testDecimalsComeBackExactly(): void
+    {
+        $prices = [12.968354728526421, 19.070108114860318, -13.953523991325989];
+        $idx = new Laurus\Index();
+        foreach ($prices as $i => $price) {
+            $idx->putDocument((string) $i, ["price" => $price]);
+        }
+        $idx->commit();
+        $returned = [];
+        foreach (array_keys($prices) as $i) {
+            $returned[] = $idx->getDocuments((string) $i)[0]["price"];
+        }
+        $this->assertSame($prices, $returned);
+    }
+
     public function testPutReplacesExisting(): void
     {
         $idx = $this->createIndex();

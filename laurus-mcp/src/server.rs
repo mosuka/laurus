@@ -1902,6 +1902,22 @@ mod tests {
 
     use super::*;
 
+    /// Issue #2156: a number of 17 digits in the arguments of `put_document`
+    /// used to reach the server as its neighbor, `12.96835472852642`.
+    #[test]
+    fn put_document_sends_a_decimal_exactly() {
+        use laurus_server::proto::laurus::v1::value::Kind;
+
+        let params: PutDocumentParams =
+            serde_json::from_str(r#"{"id": "a", "fields": {"price": 12.968354728526421}}"#)
+                .unwrap();
+        let document = convert::json_to_document(&json!({"fields": params.fields})).unwrap();
+        assert_eq!(
+            document.fields["price"].kind,
+            Some(Kind::Float64Value(12.968354728526421))
+        );
+    }
+
     /// Issue #1879: `add_field` and `update_field` read `field_option_json`
     /// into the core `FieldOption` with serde and send it to the server as
     /// proto. The proto carries a text field's `highlight_offsets` as set,
