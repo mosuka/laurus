@@ -16,6 +16,7 @@ mod phrase_suggest;
 mod query;
 mod schema;
 mod search;
+mod sort;
 mod spell_correction;
 mod suggest;
 
@@ -35,6 +36,7 @@ use search::{
     PyGroupBy, PyLateInteractionRescore, PyRRF, PySearchRequest, PySearchResponse, PySearchResult,
     PyTotalHits, PyWeightedSum,
 };
+use sort::{PyDistanceFrom, PySortBy};
 use spell_correction::PySpellCorrectionResult;
 
 /// Laurus — unified lexical, vector, and hybrid search for Python.
@@ -86,6 +88,10 @@ fn laurus(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     // ── Grouping (Issue #1297) ────────────────────────────────────────────
     m.add_class::<PyGroupBy>()?;
+
+    // ── Sorting and distances (Issue #2143) ───────────────────────────────
+    m.add_class::<PySortBy>()?;
+    m.add_class::<PyDistanceFrom>()?;
 
     // ── Lexical query types ───────────────────────────────────────────────
     m.add_class::<PyTermQuery>()?;

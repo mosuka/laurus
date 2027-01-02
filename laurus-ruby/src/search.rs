@@ -6,12 +6,14 @@ use crate::convert::{data_value_to_rb, document_to_hash, rb_token_vectors};
 use crate::query::{
     extract_lexical_query, is_vector_query, rb_to_lexical_search_query, rb_to_vector_search_query,
 };
+use crate::sort::{rb_to_distance, rb_to_sort_by};
 use crate::spell_correction::{RbSpellCorrectionResult, rb_to_spell_correction};
 use laurus::vector::Vector;
 use laurus::{
-    DataValue, Document, FusionAlgorithm, GroupBy, HighlightConfig, HighlightOptions,
-    LexicalSearchQuery, RescoreOptions, SearchRequestBuilder, SearchResult, SpellCorrection,
-    SpellCorrectionResult, TotalHits, TotalHitsRelation, TrackTotalHits, VectorSearchQuery,
+    DataValue, DistanceFrom, Document, FusionAlgorithm, GroupBy, HighlightConfig, HighlightOptions,
+    LexicalSearchQuery, RescoreOptions, SearchRequestBuilder, SearchResult, SortField,
+    SpellCorrection, SpellCorrectionResult, TotalHits, TotalHitsRelation, TrackTotalHits,
+    VectorSearchQuery,
 };
 use magnus::prelude::*;
 use magnus::scan_args::{get_kwargs, scan_args};
@@ -407,6 +409,10 @@ pub fn rb_to_group_by(value: Value) -> Result<GroupBy, Error> {
 ///     #1297).
 ///   - `inner_hits` (Array of SearchResult): With `group_by:`, the group's
 ///     next best hits, in ranking order. Empty for an ungrouped search.
+///   - `distance` (Float | nil): With a `sort_by:` that has a `center:`, or
+///     with `distance:`, the distance in meters of the document's closest
+///     point; `nil` otherwise and for a document without a point (Issue
+///     #2143).
 #[magnus::wrap(class = "Laurus::SearchResult")]
 pub struct RbSearchResult {
     pub id: String,
@@ -418,6 +424,7 @@ pub struct RbSearchResult {
     pub group_key: Option<DataValue>,
     /// The engine's inner hits, converted when `inner_hits` is called.
     pub inner_hits: Vec<SearchResult>,
+    pub distance: Option<f64>,
 }
 
 impl RbSearchResult {
@@ -471,6 +478,12 @@ impl RbSearchResult {
         Ok(arr)
     }
 
+    /// Return the distance in meters the search asked for, or nil (Issue
+    /// #2143).
+    fn distance(&self) -> Option<f64> {
+        self.distance
+    }
+
     fn inspect(&self) -> String {
         format!("SearchResult(id='{}', score={:.4})", self.id, self.score)
     }
@@ -493,6 +506,7 @@ pub fn to_rb_search_result(r: SearchResult) -> RbSearchResult {
         highlights: r.highlights,
         group_key: r.group_key,
         inner_hits: r.inner_hits,
+        distance: r.distance,
     }
 }
 
@@ -704,6 +718,10 @@ pub struct RbSearchRequest {
     track_total_hits: TrackTotalHits,
     /// The spell correction of the query string (Issue #1960).
     spell_correction: Option<SpellCorrection>,
+    /// What to order the results by, instead of by score (Issue #2143).
+    sort_by: Option<SortField>,
+    /// The distance to return with each result (Issue #2143).
+    distance: Option<DistanceFrom>,
 }
 
 impl RbSearchRequest {
@@ -736,13 +754,17 @@ impl RbSearchRequest {
     ///     or `false`/`nil`, read as `Index#search`'s.
     ///   - `spell_correction:` - A Hash correcting the spelling of the query
     ///     string (Issue #1960), read as `Index#search`'s.
+    ///   - `sort_by:` - `SortBy` ordering the results by the value of a field
+    ///     or the distance of its points, instead of by score (Issue #2143).
+    ///   - `distance:` - `DistanceFrom` returning a distance with each result
+    ///     (Issue #2143).
     fn new(args: &[Value]) -> Result<Self, Error> {
         let ruby = Ruby::get().expect("called from Ruby thread");
         let args = scan_args::<(), (), (), (), RHash, ()>(args)?;
         // `ScanArgsOpt` stops at 9 elements, which the list below fills, so
-        // `group_by:` (Issue #1297), `track_total_hits:` (Issue #1472) and
-        // `spell_correction:` (Issue #1960) are taken out of the keyword
-        // hash first.
+        // `group_by:` (Issue #1297), `track_total_hits:` (Issue #1472),
+        // `spell_correction:` (Issue #1960), `sort_by:` and `distance:`
+        // (Issue #2143) are taken out of the keyword hash first.
         let group_by = args
             .keywords
             .delete::<_, Option<Value>>(ruby.to_symbol("group_by"))?
@@ -758,6 +780,18 @@ impl RbSearchRequest {
             .delete::<_, Option<Value>>(ruby.to_symbol("spell_correction"))?
             .filter(|value| !value.is_nil())
             .map(rb_to_spell_correction)
+            .transpose()?;
+        let sort_by = args
+            .keywords
+            .delete::<_, Option<Value>>(ruby.to_symbol("sort_by"))?
+            .filter(|value| !value.is_nil())
+            .map(rb_to_sort_by)
+            .transpose()?;
+        let distance = args
+            .keywords
+            .delete::<_, Option<Value>>(ruby.to_symbol("distance"))?
+            .filter(|value| !value.is_nil())
+            .map(rb_to_distance)
             .transpose()?;
         // `Option<Option<Value>>` for the keywords whose default is `nil`:
         // an explicit `nil` is the same as leaving them out (Issue #1616).
@@ -861,6 +895,8 @@ impl RbSearchRequest {
             group_by,
             track_total_hits,
             spell_correction,
+            sort_by,
+            distance,
         })
     }
 
@@ -908,6 +944,9 @@ impl RbSearchRequest {
         if let Some(spell_correction) = &self.spell_correction {
             builder = builder.spell_correction(spell_correction.clone());
         }
+        // Likewise; the engine refuses a sort beside a vector query (Issue
+        // #2143).
+        builder = sorted_and_measured(builder, self.sort_by.as_ref(), self.distance.as_ref());
 
         // `query` with `lexical_query` / `vector_query` (Issue #1372). A DSL
         // string is searched together with `vector_query` (the engine adds
@@ -986,6 +1025,22 @@ impl RbSearchRequest {
 // Helper: build a SearchRequest from `Index#search` arguments
 // ---------------------------------------------------------------------------
 
+/// Set what `builder` sorts by and the distance it returns, if any (Issue
+/// #2143).
+fn sorted_and_measured(
+    mut builder: SearchRequestBuilder,
+    sort_by: Option<&SortField>,
+    distance: Option<&DistanceFrom>,
+) -> SearchRequestBuilder {
+    if let Some(sort_by) = sort_by {
+        builder = builder.sort_by(sort_by.clone());
+    }
+    if let Some(distance) = distance {
+        builder = builder.distance(distance.field.clone(), distance.center);
+    }
+    builder
+}
+
 /// Build a [`laurus::SearchRequest`] from the arguments passed to
 /// `Index#search(query, limit:, offset:, highlight:, rescore:)`.
 ///
@@ -996,9 +1051,9 @@ impl RbSearchRequest {
 /// - `VectorQuery` or `VectorTextQuery`
 ///
 /// When `query` is a `SearchRequest`, `limit`/`offset`/`highlight`/`rescore`/
-/// `group_by`/`track_total_hits`/`spell_correction` are used as-is from the
-/// request without overriding — same precedent as `limit`/`offset` already
-/// had here before highlighting existed.
+/// `group_by`/`track_total_hits`/`spell_correction`/`sort_by`/`distance` are
+/// used as-is from the request without overriding — same precedent as
+/// `limit`/`offset` already had here before highlighting existed.
 ///
 /// # Arguments
 ///
@@ -1011,6 +1066,8 @@ impl RbSearchRequest {
 /// * `track_total_hits` - Already-parsed `track_total_hits:` (Issue #1472).
 /// * `spell_correction` - Already-parsed `spell_correction:`, if it was
 ///   given (Issue #1960).
+/// * `sort_by` - Already-parsed `sort_by:`, if it was given (Issue #2143).
+/// * `distance` - Already-parsed `distance:`, if it was given (Issue #2143).
 ///
 /// # Returns
 ///
@@ -1025,6 +1082,8 @@ pub fn build_request_from_rb(
     group_by: Option<&GroupBy>,
     track_total_hits: TrackTotalHits,
     spell_correction: Option<&SpellCorrection>,
+    sort_by: Option<&SortField>,
+    distance: Option<&DistanceFrom>,
 ) -> Result<laurus::SearchRequest, Error> {
     // Full SearchRequest object
     if let Ok(req) = <&RbSearchRequest>::try_convert(query) {
@@ -1050,6 +1109,7 @@ pub fn build_request_from_rb(
     if let Some(spell_correction) = spell_correction {
         builder = builder.spell_correction(spell_correction.clone());
     }
+    builder = sorted_and_measured(builder, sort_by, distance);
 
     // DSL string
     if let Ok(s) = String::try_convert(query) {
@@ -1123,6 +1183,7 @@ pub fn define(ruby: &Ruby, module: &RModule) -> Result<(), Error> {
     sr.define_method("highlights", magnus::method!(RbSearchResult::highlights, 0))?;
     sr.define_method("group_key", magnus::method!(RbSearchResult::group_key, 0))?;
     sr.define_method("inner_hits", magnus::method!(RbSearchResult::inner_hits, 0))?;
+    sr.define_method("distance", magnus::method!(RbSearchResult::distance, 0))?;
     sr.define_method("inspect", magnus::method!(RbSearchResult::inspect, 0))?;
     sr.define_method("to_s", magnus::method!(RbSearchResult::inspect, 0))?;
 

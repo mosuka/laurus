@@ -13,13 +13,17 @@ use crate::query::{
     JsVectorQuery, JsVectorQueryInner, JsVectorTextQuery, JsWildcardQuery, extract_lexical_query,
     query_to_lexical_search_query, vector_query_to_search_query,
 };
+use crate::sort::{
+    JsDistanceFromOptions, JsSortByOptions, js_distance_from_options_to_core,
+    js_sort_by_options_to_core,
+};
 use crate::spell_correction::{
     JsSpellCorrectionResult, spell_correction_from_js, to_js_spell_correction_result,
 };
 use laurus::vector::Vector;
 use laurus::{
-    FusionAlgorithm, GroupBy, HighlightConfig, HighlightOptions, LexicalSearchQuery,
-    RescoreOptions, SearchRequestBuilder, SearchResult, SpellCorrection, TotalHits,
+    DistanceFrom, FusionAlgorithm, GroupBy, HighlightConfig, HighlightOptions, LexicalSearchQuery,
+    RescoreOptions, SearchRequestBuilder, SearchResult, SortField, SpellCorrection, TotalHits,
     TotalHitsRelation, TrackTotalHits,
 };
 use napi::bindgen_prelude::*;
@@ -336,6 +340,10 @@ impl JsWeightedSum {
 ///     value (Issue #1297).
 ///   - `innerHits` (SearchResult[]): With `groupBy`, the group's next best
 ///     hits, in ranking order. Empty for an ungrouped search.
+///   - `distance` (number | undefined): With a `sortBy` that has a `center`,
+///     or with `distance`, the distance in meters of the document's closest
+///     point; absent otherwise and for a document without a point (Issue
+///     #2143).
 #[napi(object)]
 pub struct JsSearchResult {
     /// External document identifier.
@@ -351,6 +359,8 @@ pub struct JsSearchResult {
     /// The group's next best hits, each with the same `groupKey` and no
     /// inner hits of its own (Issue #1297).
     pub inner_hits: Vec<JsSearchResult>,
+    /// The distance in meters the search asked for (Issue #2143).
+    pub distance: Option<f64>,
 }
 
 /// Convert a [`SearchResult`] from the engine into a serializable [`JsSearchResult`].
@@ -377,6 +387,7 @@ pub fn to_js_search_result(r: SearchResult) -> JsSearchResult {
         highlights: r.highlights,
         group_key: r.group_key.as_ref().map(data_value_to_json),
         inner_hits: r.inner_hits.into_iter().map(to_js_search_result).collect(),
+        distance: r.distance,
     }
 }
 
@@ -490,6 +501,10 @@ pub struct JsSearchRequest {
     pub(crate) track_total_hits: TrackTotalHits,
     /// The spell correction of the DSL string (Issue #1960).
     pub(crate) spell_correction: Option<SpellCorrection>,
+    /// What to order the results by, instead of by score (Issue #2143).
+    pub(crate) sort_by: Option<SortField>,
+    /// The distance to return with each result (Issue #2143).
+    pub(crate) distance: Option<DistanceFrom>,
 }
 
 pub enum FusionChoice {
@@ -548,6 +563,14 @@ pub struct JsSearchRequestOptions {
     /// `Index.search`'s `spellCorrection`.
     #[napi(ts_type = "SpellCorrectionOptions | null")]
     pub spell_correction: Option<Json>,
+    /// What to order the results by, instead of by score (Issue #2143).
+    /// Plain data, like `highlight`.
+    #[napi(ts_type = "JsSortByOptions | null")]
+    pub sort_by: Option<Checked<JsSortByOptions>>,
+    /// The distance to return with each result (Issue #2143). Plain data,
+    /// like `highlight`.
+    #[napi(ts_type = "JsDistanceFromOptions | null")]
+    pub distance: Option<Checked<JsDistanceFromOptions>>,
 }
 
 impl OptionKeys for JsSearchRequestOptions {
@@ -561,6 +584,8 @@ impl OptionKeys for JsSearchRequestOptions {
         "groupBy",
         "trackTotalHits",
         "spellCorrection",
+        "sortBy",
+        "distance",
     ];
 }
 
@@ -588,15 +613,15 @@ impl JsSearchRequest {
     /// # Errors
     ///
     /// Throws an `ObjectExpected` error if the options, `highlight`,
-    /// `rescore` or `groupBy` is not an object (Issue #1971). Throws an
-    /// `InvalidArg` error if one of them has a key it does not take (Issue
-    /// #1969), if `limit` or `offset` is not an integer from 0 to 4294967295
-    /// (Issue #1612), or if `trackTotalHits` is not `true`, `false`, `null`
-    /// or such an integer (Issue #1472). The values of `highlight`,
-    /// `rescore` and `groupBy` are checked when the request is searched. A
-    /// key set to `null` is the same as one left out. Throws the error
-    /// `Index.search` gives for a `spellCorrection` it cannot read (Issue
-    /// #1960).
+    /// `rescore`, `groupBy`, `sortBy` or `distance` is not an object (Issue
+    /// #1971). Throws an `InvalidArg` error if one of them has a key it does
+    /// not take (Issue #1969), if `limit` or `offset` is not an integer from
+    /// 0 to 4294967295 (Issue #1612), or if `trackTotalHits` is not `true`,
+    /// `false`, `null` or such an integer (Issue #1472). The values of
+    /// `highlight`, `rescore` and `groupBy` are checked when the request is
+    /// searched. A key set to `null` is the same as one left out. Throws the
+    /// error `Index.search` gives for a `spellCorrection` (Issue #1960), a
+    /// `sortBy` or a `distance` (Issue #2143) it cannot read.
     #[napi(constructor)]
     pub fn new(
         #[napi(ts_arg_type = "JsSearchRequestOptions | undefined | null")] options: Option<
@@ -615,6 +640,8 @@ impl JsSearchRequest {
                 group_by: None,
                 track_total_hits: None,
                 spell_correction: None,
+                sort_by: None,
+                distance: None,
             },
         };
         let highlight = options
@@ -636,6 +663,14 @@ impl JsSearchRequest {
         )?;
         let spell_correction =
             spell_correction_from_js(CONTEXT, options.spell_correction.map(Json::into_inner))?;
+        let sort_by = options
+            .sort_by
+            .map(|s| js_sort_by_options_to_core(s.get(CONTEXT)?, CONTEXT))
+            .transpose()?;
+        let distance = options
+            .distance
+            .map(|d| js_distance_from_options_to_core(d.get(CONTEXT)?, CONTEXT))
+            .transpose()?;
         Ok(Self {
             query_dsl: options.query_dsl,
             lexical_query: None,
@@ -649,6 +684,8 @@ impl JsSearchRequest {
             group_by,
             track_total_hits,
             spell_correction,
+            sort_by,
+            distance,
         })
     }
 
@@ -967,6 +1004,14 @@ impl JsSearchRequest {
         // (Issue #1960).
         if let Some(spell_correction) = &self.spell_correction {
             builder = builder.spell_correction(spell_correction.clone());
+        }
+        // Likewise; the engine refuses a sort beside a vector query (Issue
+        // #2143).
+        if let Some(sort_by) = &self.sort_by {
+            builder = builder.sort_by(sort_by.clone());
+        }
+        if let Some(distance) = &self.distance {
+            builder = builder.distance(distance.field.clone(), distance.center);
         }
 
         // DSL with a lexical / vector query (Issue #1372). A DSL is searched

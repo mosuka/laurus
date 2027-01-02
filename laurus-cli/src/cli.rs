@@ -632,13 +632,9 @@ fn parse_center(value: &str) -> Result<DistanceCenter, String> {
 ///
 /// Returns a message for clap for any other value.
 fn parse_sort_order(value: &str) -> Result<SortOrder, String> {
-    if value.eq_ignore_ascii_case("asc") {
-        Ok(SortOrder::Asc)
-    } else if value.eq_ignore_ascii_case("desc") {
-        Ok(SortOrder::Desc)
-    } else {
-        Err("expected asc or desc".to_string())
-    }
+    value
+        .parse()
+        .map_err(|_| "expected asc or desc".to_string())
 }
 
 /// Parse `--spell-correction` (Issue #1960) as the HTTP gateway reads

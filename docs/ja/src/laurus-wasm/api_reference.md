@@ -13,7 +13,7 @@ Index.search: highlight.fragmentSize must be an integer from 0 to 4294967295, go
 
 ## オブジェクトの引数
 
-文書、options オブジェクト（`highlight`・`rescore`・`groupBy`・`fusion`・`spellCorrection`、`suggest` と `suggestPhrase` の options）、アナライザーの定義、`addEmbedder` の設定は、どの深さでも、オブジェクト自身の列挙できるキーだけを読みます。`Object.entries` が並べるキーで、Node.js バインディングとも同じです（Issue #2014、#2016）。prototype やクラスの getter から継承しただけのキーは、読みも拒否もしません。HTTP ゲートウェイには、そうしたキーが届かないのと同じです。値の読み方はこれまでどおりで、`NaN` も検査まで届き、列を受ける位置には `Set` のような iterable も渡せます。
+文書、options オブジェクト（`highlight`・`rescore`・`groupBy`・`fusion`・`spellCorrection`・`sortBy`・`distance`、`suggest` と `suggestPhrase` の options）、アナライザーの定義、`addEmbedder` の設定は、どの深さでも、オブジェクト自身の列挙できるキーだけを読みます。`Object.entries` が並べるキーで、Node.js バインディングとも同じです（Issue #2014、#2016）。prototype やクラスの getter から継承しただけのキーは、読みも拒否もしません。HTTP ゲートウェイには、そうしたキーが届かないのと同じです。値の読み方はこれまでどおりで、`NaN` も検査まで届き、列を受ける位置には `Set` のような iterable も渡せます。
 
 ```javascript
 // prototype の `extra` は拒否されず、prototype の `numSug` は読まれない。
@@ -153,7 +153,7 @@ OPFS で永続化されたインデックスを開くか、新規作成します
 
 - **戻り値:** `Promise<void>`
 
-#### `search(query, limit?, offset?, highlight?, rescore?, groupBy?, fusion?, trackTotalHits?, spellCorrection?)`
+#### `search(query, limit?, offset?, highlight?, rescore?, groupBy?, fusion?, trackTotalHits?, spellCorrection?, sortBy?, distance?)`
 
 DSL 文字列クエリで検索します。
 
@@ -167,6 +167,8 @@ DSL 文字列クエリで検索します。
   - `fusion` (`FusionOptions`, 省略可) -- ハイブリッドのクエリが lexical と vector の結果を融合する方法を、RRF と WeightedSum から選ぶ（Issue #1554）。詳細は下記の[ハイブリッド検索の融合](#ハイブリッド検索の融合)を参照
   - `trackTotalHits` (number または boolean, 省略可) -- 総ヒット数をレスポンスの `totalHits` に入れるよう求める（Issue #1472）。詳細は下記の[総ヒット数](#総ヒット数)を参照
   - `spellCorrection` (object, 省略可) -- 検索で見つかる文書が少ないときにクエリのスペルを修正し、その結果をレスポンスの `spellCorrection` に入れる（Issue #1960）。詳細は下記の[スペル修正](#スペル修正)を参照
+  - `sortBy` (`SortByOptions`, 省略可) -- 結果をフィールドの値か、ある点からの距離の順に並べる（Issue #2143）。詳細は下記の[並べ替えと距離](#並べ替えと距離)を参照
+  - `distance` (`DistanceFromOptions`, 省略可) -- 各結果のある点からの距離を返す（Issue #2143）。詳細は下記の[並べ替えと距離](#並べ替えと距離)を参照
 - **戻り値:** `Promise<SearchResponse>`
 
 #### `searchTerm(field, term, limit?, offset?, highlight?)`
@@ -219,7 +221,7 @@ const { results } = await index.search("body:rust", 10, 0, {
 // results[0].highlights => { body: ["<em>Rust</em> is a systems programming language"] }
 ```
 
-#### `searchVector(field, vector, limit?, offset?, rescore?, groupBy?)`
+#### `searchVector(field, vector, limit?, offset?, rescore?, groupBy?, distance?)`
 
 ベクトル類似度で検索します。
 
@@ -229,9 +231,10 @@ const { results } = await index.search("body:rust", 10, 0, {
   - `limit`, `offset` (number, 省略可)
   - `rescore` (`RescoreOptions`, 省略可) -- `search` の `rescore` 引数と同じ
   - `groupBy` (`GroupByOptions`, 省略可) -- `search` の `groupBy` 引数と同じ
+  - `distance` (`DistanceFromOptions`, 省略可) -- `search` の `distance` 引数と同じ
 - **戻り値:** `Promise<SearchResponse>`（`totalHits` なし）
 
-#### `searchVectorText(field, text, limit?, offset?, rescore?, groupBy?)`
+#### `searchVectorText(field, text, limit?, offset?, rescore?, groupBy?, distance?)`
 
 テキストで検索します（登録された埋め込み器で変換）。
 
@@ -241,6 +244,7 @@ const { results } = await index.search("body:rust", 10, 0, {
   - `limit`, `offset` (number, 省略可)
   - `rescore` (`RescoreOptions`, 省略可) -- `search` の `rescore` 引数と同じ
   - `groupBy` (`GroupByOptions`, 省略可) -- `search` の `groupBy` 引数と同じ
+  - `distance` (`DistanceFromOptions`, 省略可) -- `search` の `distance` 引数と同じ
 - **戻り値:** `Promise<SearchResponse>`（`totalHits` なし）
 
 #### Late interaction による再採点
@@ -315,6 +319,78 @@ const { results } = await index.search("body:lifetimes", 10, 0, undefined, undef
 });
 results.map((r) => [r.groupKey, r.innerHits.map((hit) => hit.document.body)]);
 // => [["faq", []], ["manual", ["Elided lifetimes follow three rules."]]]
+```
+
+#### 並べ替えと距離
+
+`search` は、末尾に省略可能な 2 つの引数を受け付けます（Issue #2143）。`sortBy` は、結果をスコアの代わりに、フィールドの値か、フィールドの点と基準点との距離の順に並べます。`distance` は、結果の順を変えずに、各結果の基準点からの距離を返します。`searchVector` と `searchVectorText` も `distance` を受け付けます。ほかの検索メソッドは、どちらも取りません。
+
+```typescript
+interface SortByOptions {
+  field: string;
+  order?: "asc" | "desc";  // デフォルト "asc"
+  center?: DistanceCenter;
+}
+
+interface DistanceFromOptions {
+  field: string;
+  center: DistanceCenter;
+}
+
+interface DistanceCenter {
+  lat: number;  // Geo フィールド。度
+  lon: number;
+  // Geo3d フィールドでは、地球の中心からのメートル:
+  // x: number; y: number; z: number;
+}
+```
+
+| キー | 型 | デフォルト | 説明 |
+| :--- | :--- | :--- | :--- |
+| `sortBy.field` | `string` | -- | `center` を渡さない場合は、`_id` か、点でもベクトルでもない stored のフィールド。渡す場合は、stored の Geo か Geo3d のフィールド。 |
+| `sortBy.order` | `string` | `"asc"` | `"asc"`（`center` を渡した場合は近い順）か `"desc"`。 |
+| `sortBy.center` | `DistanceCenter` | -- | 距離を測る基準点。文書に書く形と同じ。 |
+| `distance.field` | `string` | -- | stored の Geo か Geo3d のフィールド。 |
+| `distance.center` | `DistanceCenter` | -- | 返す距離を測る基準点。 |
+
+`sortBy.center` か `distance` を渡すと、各結果は `distance` に距離をメートルで持ちます。複数の点を持つ文書は、最も近い点で測ります。点の無い文書は距離を持たず、並べ替えでは昇順でも降順でも最後になります。両方を渡すと、結果は `distance` で求めた距離を持ちます。距離の測り方と、[`searchGeoNearest`](#searchgeonearestfield-lat-lon-k-limit-offset-maxradiusm) のほうが向く場合は、[距離によるソート](../concepts/search/lexical_search.md#距離によるソート)を参照してください。
+
+ベクトルのクエリを含む検索は、スコアの順に並ぶので並べ替えられませんが、`distance` は受け付けます。
+
+`field`（`distance` では `center` も）のないオブジェクトや、型の合わない値は `Invalid sortBy options: ...` か `Invalid distance options: ...` で例外になります。オブジェクトが受けないキー、ほかの `order`、`{ lat, lon }` でも `{ x, y, z }` でもない `center` は、`Index.search: sortBy.center must be { lat, lon } for a Geo field or { x, y, z } for a Geo3d field` のように、名指しする例外になります。それ以外は、検索を始める前にエンジンが検査します。フィールドが存在しないか stored でない、点のフィールドなのに `center` が無い、`center` の種類と合わない、`center` が範囲の外、`sortBy` をベクトルのクエリと一緒に渡した場合に、`sort_by: ...` か `distance: ...` を含むエラーになります。
+
+```javascript
+const schema = new Schema();
+schema.addTextField("category");
+schema.addIntegerField("opened");
+schema.addGeoField("location");
+const index = await Index.create(schema);
+await index.putDocument("ginza", { category: "cafe", opened: 2023, location: { lat: 35.6717, lon: 139.765 } });
+await index.putDocument("ueno", { category: "cafe", opened: 2019, location: { lat: 35.7141, lon: 139.7774 } });
+await index.putDocument("online", { category: "cafe", opened: 2021 });
+await index.putDocument("marunouchi", { category: "cafe", opened: 2015, location: { lat: 35.682, lon: 139.765 } });
+await index.commit();
+
+// 東京駅に近い順。
+const center = { lat: 35.6812, lon: 139.7671 };
+const nearest = { field: "location", center };
+let response = await index.search("category:cafe", 10, 0, null, null, null, null, null, null, nearest);
+for (const { id, distance } of response.results) console.log(id, distance);
+// marunouchi 209.49688969506568
+// ginza 1073.2472049841074
+// ueno 3774.7006110803723
+// online null
+
+// 新しい順。
+const newest = { field: "opened", order: "desc" };
+response = await index.search("category:cafe", 10, 0, null, null, null, null, null, null, newest);
+console.log(response.results.map((r) => r.id));
+// [ 'ginza', 'online', 'ueno', 'marunouchi' ]
+
+// スコアの順のまま、距離を付ける。
+response = await index.search("category:cafe", 2, 0, null, null, null, null, null, null, null, nearest);
+console.log(response.results.map((r) => [r.id, r.distance]));
+// [ [ 'ginza', 1073.2472049841074 ], [ 'ueno', 3774.7006110803723 ] ]
 ```
 
 #### ハイブリッド検索の融合
@@ -1272,12 +1348,15 @@ interface SearchResult {
   highlights: Record<string, string[]>;
   groupKey: string | number | boolean | null;
   innerHits: SearchResult[];
+  distance: number | null;
 }
 ```
 
 `highlights` はリクエストの `highlight.fields` で指定した各フィールドをハイライト済みフラグメント（最も良いものが先頭）にマッピングします。ハイライトされなかったフィールドはオブジェクトに現れず、`highlight` を要求しなかった場合 `highlights` は `{}` になります。詳細は[ハイライト](#ハイライト)を参照してください。
 
 `groupBy` を指定した場合、`groupKey` は結果のグループが共有する値です（DateTime の値は RFC 3339 の文字列。値を持たない hit では `null`）。`innerHits` にはグループの残りの hit が順位順に入り、それぞれ同じ `groupKey` を持ち、自身の inner hits は持ちません。グループ化しない検索では、`groupKey` は `null`、`innerHits` は空です。詳細は[検索結果のグループ化](#検索結果のグループ化)を参照してください。
+
+`distance` か、`center` のある `sortBy` を指定した場合、`distance` は文書の最も近い点と基準点との距離（メートル）です。グループの inner hits も持ちます。点の無い文書と、どちらも指定しなかった検索では `null` です。詳細は[並べ替えと距離](#並べ替えと距離)を参照してください。
 
 ## Analysis
 

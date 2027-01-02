@@ -40,8 +40,8 @@ class Index:
 | `delete_documents(id)` | Delete all versions for the given ID. |
 | `commit()` | Flush buffered writes and make all pending changes searchable. |
 | `flush_wal()` | Force a durable WAL barrier. See [WAL sync policy / durability](#wal-sync-policy--durability). |
-| `search(query, *, limit=10, offset=0, highlight=None, rescore=None, group_by=None, track_total_hits=None, spell_correction=None) -> SearchResponse` | Execute a search query and return a [`SearchResponse`](#searchresponse) with the page of results in `results`. `track_total_hits` asks for the total hit count (Issue #1472); see [Total hits](#total-hits). `rescore` takes a [`LateInteractionRescore`](#lateinteractionrescore) that reorders the top results by late interaction over a multi-vector field (Issue #1351). `group_by` takes a [`GroupBy`](#groupby) that groups the results by a field's value (Issue #1297); `limit` and `offset` then count groups. `spell_correction` corrects the spelling of the query string when the search finds few documents (Issue #1960); see [Spell correction](#spell-correction). When `query` is a `SearchRequest`, the request's own `rescore`, `group_by`, `track_total_hits` and `spell_correction` are used and these keywords are ignored. |
-| `search_batch(queries, *, limit=10, offset=0, highlight=None, group_by=None, track_total_hits=None, spell_correction=None) -> list[SearchResponse]` | Execute multiple independent searches in one call. Each query is dispatched in parallel on the underlying tokio runtime. `responses[i]` is the [`SearchResponse`](#searchresponse) of `queries[i]`, with its own `total_hits` and `spell_correction`. Empty input returns `[]`. `highlight`, `group_by`, `track_total_hits` and `spell_correction` apply identically to every query in the batch, except that a `SearchRequest` element uses its own. There is no `rescore` keyword; pass a `SearchRequest` with `rescore=` for each query that needs one. A query that cannot be converted or that the engine rejects raises the exception `search` raises for it, with the query's position in front of the message: `queries[1]: ...` (Issue #1627). |
+| `search(query, *, limit=10, offset=0, highlight=None, rescore=None, group_by=None, track_total_hits=None, spell_correction=None, sort_by=None, distance=None) -> SearchResponse` | Execute a search query and return a [`SearchResponse`](#searchresponse) with the page of results in `results`. `track_total_hits` asks for the total hit count (Issue #1472); see [Total hits](#total-hits). `rescore` takes a [`LateInteractionRescore`](#lateinteractionrescore) that reorders the top results by late interaction over a multi-vector field (Issue #1351). `group_by` takes a [`GroupBy`](#groupby) that groups the results by a field's value (Issue #1297); `limit` and `offset` then count groups. `spell_correction` corrects the spelling of the query string when the search finds few documents (Issue #1960); see [Spell correction](#spell-correction). `sort_by` takes a [`SortBy`](#sortby) that orders the results by a field's value or by distance, and `distance` a [`DistanceFrom`](#distancefrom) that returns each result's distance from a point (Issue #2143). When `query` is a `SearchRequest`, the request's own `rescore`, `group_by`, `track_total_hits`, `spell_correction`, `sort_by` and `distance` are used and these keywords are ignored. |
+| `search_batch(queries, *, limit=10, offset=0, highlight=None, group_by=None, track_total_hits=None, spell_correction=None, sort_by=None, distance=None) -> list[SearchResponse]` | Execute multiple independent searches in one call. Each query is dispatched in parallel on the underlying tokio runtime. `responses[i]` is the [`SearchResponse`](#searchresponse) of `queries[i]`, with its own `total_hits` and `spell_correction`. Empty input returns `[]`. `highlight`, `group_by`, `track_total_hits`, `spell_correction`, `sort_by` and `distance` apply identically to every query in the batch, except that a `SearchRequest` element uses its own. There is no `rescore` keyword; pass a `SearchRequest` with `rescore=` for each query that needs one. A query that cannot be converted or that the engine rejects raises the exception `search` raises for it, with the query's position in front of the message: `queries[1]: ...` (Issue #1627). |
 | `stats() -> dict` | Return index statistics (`document_count`, `vector_fields`). |
 | `suggest(field, text, *, num_sug=None, suggest_mode=None, ...) -> dict` | Suggest spelling corrections for each word of a text from the terms of an indexed Text field (Issue #1945). See [Spelling suggestions](#spelling-suggestions). |
 | `suggest_phrase(field, text, *, size=None, smoothing=None, ...) -> dict` | Suggest corrections of a whole text from a field of shingles, as Elasticsearch's phrase suggester does (Issue #2004). See [Phrase suggestions](#phrase-suggestions). |
@@ -967,6 +967,8 @@ class SearchRequest:
         group_by: GroupBy | None = None,
         track_total_hits: int | bool | None = None,
         spell_correction: dict | None = None,
+        sort_by: SortBy | None = None,
+        distance: DistanceFrom | None = None,
     ) -> None: ...
 ```
 
@@ -984,6 +986,8 @@ class SearchRequest:
 | `group_by` | A [`GroupBy`](#groupby) grouping the results of this request (Issue #1297). It takes the place of the `group_by` keyword of `Index.search` and `Index.search_batch`, which is ignored when a `SearchRequest` is passed. |
 | `track_total_hits` | How many matches to count for the response's `total_hits` (Issue #1472), read as `Index.search`'s; see [Total hits](#total-hits). It takes the place of the `track_total_hits` keyword of `Index.search` and `Index.search_batch`, which is ignored when a `SearchRequest` is passed. A value of another type raises `TypeError` or `ValueError` when the request is constructed. |
 | `spell_correction` | Corrects the spelling of `query`, a DSL string, read as `Index.search`'s (Issue #1960); see [Spell correction](#spell-correction). It takes the place of the `spell_correction` keyword of `Index.search` and `Index.search_batch`, which is ignored when a `SearchRequest` is passed. A dict it cannot read raises when the request is constructed. |
+| `sort_by` | A [`SortBy`](#sortby) that orders the results of this request (Issue #2143). It takes the place of the `sort_by` keyword of `Index.search` and `Index.search_batch`, which is ignored when a `SearchRequest` is passed. |
+| `distance` | A [`DistanceFrom`](#distancefrom) that returns each result's distance from a point (Issue #2143). It takes the place of the `distance` keyword of `Index.search` and `Index.search_batch`, which is ignored when a `SearchRequest` is passed. |
 
 ---
 
@@ -1090,6 +1094,96 @@ for result in index.search("body:lifetimes", group_by=laurus.GroupBy("_id", grou
 
 ---
 
+## SortBy
+
+Orders the search results by the value of a field, or by the distance of its points from a center, instead of by score (Issue #2143). Pass it as `sort_by=` to `Index.search`, `Index.search_batch` or `SearchRequest`.
+
+```python
+class SortBy:
+    def __init__(self, field: str, *, order: str = "asc", center: dict | None = None) -> None: ...
+
+    @property
+    def field(self) -> str: ...
+    @property
+    def order(self) -> str: ...
+    @property
+    def center(self) -> dict | None: ...
+```
+
+| Parameter | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `field` | `str` | -- | Without a `center`, `_id` or a stored field that holds neither points nor vectors. With one, a stored `Geo` or `Geo3d` field. |
+| `order` | `str` | `"asc"` | `"asc"` (the nearest first with a `center`) or `"desc"`, in any case. Keyword-only. |
+| `center` | `dict \| None` | `None` | The point to sort by the distance from, as a document has it: `{"lat": ..., "lon": ...}` for a `Geo` field, `{"x": ..., "y": ..., "z": ...}` for a `Geo3d` one. Keyword-only. |
+
+With a `center`, each `SearchResult` has its `distance` in meters. A document with several points counts with the closest, and one without a point comes last in both orders, without a distance. A search with a vector query is ordered by score and cannot be sorted. See [Sorting by Distance](../concepts/search/lexical_search.md#sorting-by-distance) for how the distance is measured, and for when a [`GeoNearestQuery`](#geonearestquery) is the better choice.
+
+**Errors**:
+
+- At construction, `ValueError` for another `order` and for a `center` that lacks a key, is out of range or has a coordinate that is not a number, and `TypeError` for a `center` that is not a dict.
+- `TypeError` from `Index.search`, `Index.search_batch` and `SearchRequest` when `sort_by` is not a `SortBy`.
+- `ValueError` (`Invalid argument: sort_by: ...`) from `Index.search` and `Index.search_batch`, checked before the search runs: `field` is unknown or not stored, holds points but no `center` is given, or holds something else than the `center` is for, or the search has a vector query.
+
+```python
+import laurus
+
+schema = laurus.Schema()
+schema.add_text_field("category")
+schema.add_integer_field("opened")
+schema.add_geo_field("location")
+
+index = laurus.Index(schema=schema)
+index.put_document("ginza", {"category": "cafe", "opened": 2023, "location": {"lat": 35.6717, "lon": 139.765}})
+index.put_document("ueno", {"category": "cafe", "opened": 2019, "location": {"lat": 35.7141, "lon": 139.7774}})
+index.put_document("online", {"category": "cafe", "opened": 2021})
+index.put_document("marunouchi", {"category": "cafe", "opened": 2015, "location": {"lat": 35.682, "lon": 139.765}})
+index.commit()
+
+# The nearest to Tokyo Station first.
+tokyo_station = {"lat": 35.6812, "lon": 139.7671}
+nearest = laurus.SortBy("location", center=tokyo_station)
+for result in index.search("category:cafe", sort_by=nearest).results:
+    print(result.id, result.distance)
+# marunouchi 209.49688969506573
+# ginza 1073.2472049841074
+# ueno 3774.7006110803723
+# online None
+
+# The newest first.
+newest = laurus.SortBy("opened", order="desc")
+print([result.id for result in index.search("category:cafe", sort_by=newest).results])
+# ['ginza', 'online', 'ueno', 'marunouchi']
+```
+
+---
+
+## DistanceFrom
+
+Returns with each search result the distance of a field's points from a center, in meters, as `SearchResult.distance` (Issue #2143). It does not order the results, and works with any search, one with a vector query included. Pass it as `distance=` to `Index.search`, `Index.search_batch` or `SearchRequest`.
+
+```python
+class DistanceFrom:
+    def __init__(self, field: str, center: dict) -> None: ...
+
+    @property
+    def field(self) -> str: ...
+    @property
+    def center(self) -> dict: ...
+```
+
+`field` is a stored `Geo` or `Geo3d` field, and `center` a point as [`SortBy`](#sortby) takes it, with the same errors. A `SortBy` with a `center` returns its distances without a `DistanceFrom`; with both, the results have the distance that `DistanceFrom` asks for.
+
+```python
+# The index of the SortBy example: its results stay in the order of their scores.
+from_station = laurus.DistanceFrom("location", tokyo_station)
+for result in index.search("category:cafe", limit=2, distance=from_station).results:
+    print(result.id, result.distance)
+# ginza 1073.2472049841074
+# ueno 3774.7006110803723
+```
+
+---
+
 ## SearchResponse
 
 Returned by `Index.search()`, and for each query by `Index.search_batch()` (Issue #1472).
@@ -1140,6 +1234,7 @@ class SearchResult:
     highlights: dict[str, list[str]]  # Highlighted fragments per requested field
     group_key: str | int | float | bool | None  # With group_by, the group's value
     inner_hits: list[SearchResult]  # With group_by, the group's next best hits
+    distance: float | None  # With distance, or a sort_by with a center, in meters
 ```
 
 `highlights` maps each field named in `highlight` to its highlighted fragments (best first); a field that did not highlight is absent from the dict, and `highlights` is `{}` when `highlight` was not requested. See [Highlighting](#highlighting).
@@ -1147,6 +1242,8 @@ class SearchResult:
 With `rescore`, a rescored result's `score` is its MaxSim, while results outside the rescore window keep their first-stage score. See [LateInteractionRescore](#lateinteractionrescore).
 
 With `group_by`, `group_key` is the value the result's group shares (a datetime value as an RFC 3339 string; `None` for a hit without a value) and `inner_hits` holds the group's next best hits in ranking order, each with the same `group_key` and no inner hits of its own. An ungrouped search leaves `group_key` as `None` and `inner_hits` empty. See [GroupBy](#groupby).
+
+With `distance`, or a `sort_by` with a `center`, `distance` is how far the closest point of the document is from the center, in meters, in the inner hits of a group too. It is `None` for a document without a point, and when neither was given. See [DistanceFrom](#distancefrom) and [SortBy](#sortby).
 
 ---
 

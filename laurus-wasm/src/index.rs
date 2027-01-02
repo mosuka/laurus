@@ -22,6 +22,7 @@ use crate::search::{
     build_dsl_request, build_lexical_request, build_vector_request, limit_and_offset,
     parse_fusion_options, parse_group_by_options, parse_highlight_options, parse_rescore_options,
 };
+use crate::sort::{parse_distance_options, parse_sort_by_options};
 use crate::spell_correction::{
     parse_spell_correction, spell_correction_result_to_json, total_hits_to_json,
 };
@@ -64,6 +65,7 @@ fn search_result_to_json(r: laurus::SearchResult) -> serde_json::Value {
         "highlights": r.highlights,
         "groupKey": r.group_key.as_ref().map(data_value_to_json),
         "innerHits": inner_hits,
+        "distance": r.distance,
     })
 }
 
@@ -711,12 +713,29 @@ impl WasmIndex {
     ///   of its field that read as it does, for a Japanese word typed with
     ///   the wrong kanji for its reading, on a field that records
     ///   readings.
+    /// * `sort_by` - Optional order of the results by the value of a field,
+    ///   e.g. `{ field: "year", order: "desc" }`, or by the distance of its
+    ///   points from a center, e.g.
+    ///   `{ field: "location", center: { lat: 35.68, lon: 139.77 } }`,
+    ///   instead of by score (Issue #2143). `order` is `"asc"` (the default;
+    ///   the nearest first with a `center`) or `"desc"`; `center` is
+    ///   `{ lat, lon }` for a Geo field and `{ x, y, z }` for a Geo3d one.
+    ///   Without a `center`, `field` is `_id` or a stored field; with one, a
+    ///   document with several points counts with the closest, and a document
+    ///   without a point comes last in both orders. It cannot be combined
+    ///   with a vector query.
+    /// * `distance` - Optional distance to return with each result, whatever
+    ///   the results are ordered by (Issue #2143): `{ field, center }`, of a
+    ///   stored Geo or Geo3d field and with a `center` as in `sort_by`.
     ///
     /// # Returns
     ///
     /// A response `{ results, totalHits, spellCorrection }`. `results` is an
     /// array of SearchResult objects
-    /// `{ id, score, document, highlights, groupKey, innerHits }`. With
+    /// `{ id, score, document, highlights, groupKey, innerHits, distance }`.
+    /// `distance` is the distance in meters of the document's closest point
+    /// with a `sort_by` that has a `center` or with `distance`, and `null`
+    /// otherwise and for a document without a point (Issue #2143). With
     /// `group_by`, `groupKey` is the value the result's group shares (`null`
     /// for a hit without a value) and `innerHits` holds the group's next
     /// best hits in ranking order; otherwise `groupKey` is `null` and
@@ -731,15 +750,18 @@ impl WasmIndex {
     /// # Errors
     ///
     /// Rejects if `highlight`, `rescore`, `groupBy`, `fusion`, the `rrf`
-    /// or `weightedSum` of `fusion`, or `spellCorrection` has a key it does
-    /// not take (Issues #1969, #1960), if `limit`, `offset` or an integer of
+    /// or `weightedSum` of `fusion`, `spellCorrection`, `sortBy`,
+    /// `distance` or the `center` of one of those two has a key it does not
+    /// take (Issues #1969, #1960, #2143), if `limit`, `offset` or an integer of
     /// those options is not an integer from 0 to 4294967295 (Issue #1612),
     /// if `fusion` does not set exactly one of `rrf` and `weightedSum`, or
     /// if its values are out of range, whether or not the query is hybrid
     /// (Issue #1540), if `trackTotalHits` is not `true`, `false`, `null`
     /// or an integer from 0 to 4294967295, or, from the engine, is 0 (Issue
-    /// #1472), and for a `spellCorrection` that is not an object or has a
-    /// value it cannot read or the engine refuses.
+    /// #1472), and for a `spellCorrection`, a `sortBy` or a `distance` that
+    /// is not an object or has a value it cannot read or the engine refuses,
+    /// such as a `sortBy` beside a vector query or a field that is unknown,
+    /// not stored or of another kind.
     #[wasm_bindgen]
     #[allow(clippy::too_many_arguments)]
     pub async fn search(
@@ -756,6 +778,12 @@ impl WasmIndex {
         #[wasm_bindgen(unchecked_optional_param_type = "object | null")] spell_correction: Option<
             js_sys::Object,
         >,
+        #[wasm_bindgen(unchecked_optional_param_type = "object | null")] sort_by: Option<
+            js_sys::Object,
+        >,
+        #[wasm_bindgen(unchecked_optional_param_type = "object | null")] distance: Option<
+            js_sys::Object,
+        >,
     ) -> Result<JsValue, JsValue> {
         const CONTEXT: &str = "Index.search";
         let (limit, offset) = limit_and_offset(CONTEXT, limit, offset)?;
@@ -767,6 +795,9 @@ impl WasmIndex {
         request.rescore = parse_rescore_options(rescore, CONTEXT)?;
         request.group_by = parse_group_by_options(group_by, CONTEXT)?;
         request.fusion_algorithm = parse_fusion_options(fusion, CONTEXT)?;
+        request.lexical_options.sort_by =
+            parse_sort_by_options(sort_by, CONTEXT)?.unwrap_or_default();
+        request.distance = parse_distance_options(distance, CONTEXT)?;
         let response = self.engine.search(request).await.map_err(laurus_err)?;
         search_response_to_js(response)
     }
@@ -1246,6 +1277,8 @@ impl WasmIndex {
     ///   `search`'s `rescore` argument (Issue #1351).
     /// * `group_by` - Optional grouping of the results; same shape as
     ///   `search`'s `group_by` argument (Issue #1297).
+    /// * `distance` - Optional distance to return with each result; same
+    ///   shape as `search`'s `distance` argument (Issue #2143).
     ///
     /// # Returns
     ///
@@ -1254,10 +1287,12 @@ impl WasmIndex {
     ///
     /// # Errors
     ///
-    /// Rejects if `rescore` or `groupBy` has a key it does not take (Issue
-    /// #1969), or if `limit`, `offset` or an integer of those options is
-    /// not an integer from 0 to 4294967295 (Issue #1612).
+    /// Rejects if `rescore`, `groupBy` or `distance` has a key it does not
+    /// take (Issue #1969), if `limit`, `offset` or an integer of those
+    /// options is not an integer from 0 to 4294967295 (Issue #1612), or for
+    /// a `distance` `search` rejects (Issue #2143).
     #[wasm_bindgen(js_name = "searchVector")]
+    #[allow(clippy::too_many_arguments)]
     pub async fn search_vector(
         &self,
         field: String,
@@ -1266,11 +1301,15 @@ impl WasmIndex {
         offset: Option<f64>,
         rescore: Option<js_sys::Object>,
         group_by: Option<js_sys::Object>,
+        #[wasm_bindgen(unchecked_optional_param_type = "object | null")] distance: Option<
+            js_sys::Object,
+        >,
     ) -> Result<JsValue, JsValue> {
         const CONTEXT: &str = "Index.searchVector";
         let (limit, offset) = limit_and_offset(CONTEXT, limit, offset)?;
         let rescore = parse_rescore_options(rescore, CONTEXT)?;
         let group_by = parse_group_by_options(group_by, CONTEXT)?;
+        let distance = parse_distance_options(distance, CONTEXT)?;
         let query = JsVectorQuery::VectorQuery(JsVectorQueryInner {
             field,
             vector: vector.into_iter().map(|v| v as f32).collect(),
@@ -1278,6 +1317,7 @@ impl WasmIndex {
         let mut request = build_vector_request(&query, limit, offset);
         request.rescore = rescore;
         request.group_by = group_by;
+        request.distance = distance;
         let response = self.engine.search(request).await.map_err(laurus_err)?;
         search_response_to_js(response)
     }
@@ -1294,6 +1334,8 @@ impl WasmIndex {
     ///   `search`'s `rescore` argument (Issue #1351).
     /// * `group_by` - Optional grouping of the results; same shape as
     ///   `search`'s `group_by` argument (Issue #1297).
+    /// * `distance` - Optional distance to return with each result; same
+    ///   shape as `search`'s `distance` argument (Issue #2143).
     ///
     /// # Returns
     ///
@@ -1302,10 +1344,12 @@ impl WasmIndex {
     ///
     /// # Errors
     ///
-    /// Rejects if `rescore` or `groupBy` has a key it does not take (Issue
-    /// #1969), or if `limit`, `offset` or an integer of those options is
-    /// not an integer from 0 to 4294967295 (Issue #1612).
+    /// Rejects if `rescore`, `groupBy` or `distance` has a key it does not
+    /// take (Issue #1969), if `limit`, `offset` or an integer of those
+    /// options is not an integer from 0 to 4294967295 (Issue #1612), or for
+    /// a `distance` `search` rejects (Issue #2143).
     #[wasm_bindgen(js_name = "searchVectorText")]
+    #[allow(clippy::too_many_arguments)]
     pub async fn search_vector_text(
         &self,
         field: String,
@@ -1314,15 +1358,20 @@ impl WasmIndex {
         offset: Option<f64>,
         rescore: Option<js_sys::Object>,
         group_by: Option<js_sys::Object>,
+        #[wasm_bindgen(unchecked_optional_param_type = "object | null")] distance: Option<
+            js_sys::Object,
+        >,
     ) -> Result<JsValue, JsValue> {
         const CONTEXT: &str = "Index.searchVectorText";
         let (limit, offset) = limit_and_offset(CONTEXT, limit, offset)?;
         let rescore = parse_rescore_options(rescore, CONTEXT)?;
         let group_by = parse_group_by_options(group_by, CONTEXT)?;
+        let distance = parse_distance_options(distance, CONTEXT)?;
         let query = JsVectorQuery::VectorTextQuery(JsVectorTextQuery { field, text });
         let mut request = build_vector_request(&query, limit, offset);
         request.rescore = rescore;
         request.group_by = group_by;
+        request.distance = distance;
         let response = self.engine.search(request).await.map_err(laurus_err)?;
         search_response_to_js(response)
     }
@@ -1618,6 +1667,8 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
+                None,
             )
             .await
             .expect("search must succeed");
@@ -1639,6 +1690,8 @@ mod tests {
         let js_results = index
             .search(
                 "body:rust".to_string(),
+                None,
+                None,
                 None,
                 None,
                 None,
@@ -1746,6 +1799,8 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
+                None,
             )
             .await
             .expect("search must succeed");
@@ -1755,6 +1810,8 @@ mod tests {
         let plain_hits = index
             .search(
                 "plain:ell".to_string(),
+                None,
+                None,
                 None,
                 None,
                 None,
@@ -1817,6 +1874,8 @@ mod tests {
         let hits = index
             .search(
                 "title:ell".to_string(),
+                None,
+                None,
                 None,
                 None,
                 None,
@@ -2147,6 +2206,8 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
+                None,
             )
             .await
             .unwrap();
@@ -2159,6 +2220,8 @@ mod tests {
                 None,
                 None,
                 Some(vectors_rescore()),
+                None,
+                None,
                 None,
                 None,
                 None,
@@ -2197,6 +2260,7 @@ mod tests {
                 None,
                 Some(vectors_rescore()),
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -2218,6 +2282,8 @@ mod tests {
                     None,
                     None,
                     Some(rescore),
+                    None,
+                    None,
                     None,
                     None,
                     None,
@@ -2326,6 +2392,8 @@ mod tests {
                     None,
                     None,
                     Some(highlight_object(rescore)),
+                    None,
+                    None,
                     None,
                     None,
                     None,
@@ -2468,6 +2536,7 @@ mod tests {
                 None,
                 None,
                 group_by.map(highlight_object),
+                None,
             )
             .await
             .unwrap()
@@ -2548,6 +2617,8 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
+                None,
             )
             .await
             .unwrap();
@@ -2603,6 +2674,7 @@ mod tests {
                     None,
                     None,
                     Some(highlight_object(group_by)),
+                    None,
                 )
                 .await
             else {
@@ -2706,6 +2778,8 @@ mod tests {
                 fusion.map(highlight_object),
                 None,
                 None,
+                None,
+                None,
             )
             .await
             .map(id_scores)
@@ -2757,13 +2831,23 @@ mod tests {
                     None,
                     None,
                     None,
+                    None,
+                    None,
                 )
                 .await
                 .unwrap(),
         );
         let vector = id_scores(
             index
-                .search_vector("vec".to_string(), vec![1.0, 0.0], None, None, None, None)
+                .search_vector(
+                    "vec".to_string(),
+                    vec![1.0, 0.0],
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
                 .await
                 .unwrap(),
         );
@@ -2918,6 +3002,8 @@ mod tests {
                     None,
                     None,
                     Some(fusion),
+                    None,
+                    None,
                     None,
                     None,
                 )
@@ -3099,6 +3185,8 @@ mod tests {
                     None,
                     None,
                     None,
+                    None,
+                    None,
                 )
                 .await;
             check(&mut m, "Index.search", "limit", case, result);
@@ -3107,6 +3195,8 @@ mod tests {
                     n("title:rust"),
                     Some(10.0),
                     Some(v),
+                    None,
+                    None,
                     None,
                     None,
                     None,
@@ -3247,19 +3337,19 @@ mod tests {
                 .await;
             check(&mut m, "Index.searchGeo3dPolygon", "offset", case, result);
             let result = index
-                .search_vector(n("vec"), vec(), Some(v), None, None, None)
+                .search_vector(n("vec"), vec(), Some(v), None, None, None, None)
                 .await;
             check(&mut m, "Index.searchVector", "limit", case, result);
             let result = index
-                .search_vector(n("vec"), vec(), Some(10.0), Some(v), None, None)
+                .search_vector(n("vec"), vec(), Some(10.0), Some(v), None, None, None)
                 .await;
             check(&mut m, "Index.searchVector", "offset", case, result);
             let result = index
-                .search_vector_text(n("vec"), n("rust"), Some(v), None, None, None)
+                .search_vector_text(n("vec"), n("rust"), Some(v), None, None, None, None)
                 .await;
             check(&mut m, "Index.searchVectorText", "limit", case, result);
             let result = index
-                .search_vector_text(n("vec"), n("rust"), Some(10.0), Some(v), None, None)
+                .search_vector_text(n("vec"), n("rust"), Some(10.0), Some(v), None, None, None)
                 .await;
             check(&mut m, "Index.searchVectorText", "offset", case, result);
         }
@@ -3288,6 +3378,8 @@ mod tests {
                     None,
                     None,
                     None,
+                    None,
+                    None,
                 )
                 .await;
             check(
@@ -3304,6 +3396,8 @@ mod tests {
                     None,
                     None,
                     Some(options),
+                    None,
+                    None,
                     None,
                     None,
                     None,
@@ -3330,6 +3424,8 @@ mod tests {
                     None,
                     None,
                     None,
+                    None,
+                    None,
                 )
                 .await;
             check(&mut m, "Index.search", "rescore.windowSize", case, result);
@@ -3342,6 +3438,8 @@ mod tests {
                     None,
                     None,
                     Some(options),
+                    None,
+                    None,
                     None,
                     None,
                     None,
@@ -3376,7 +3474,15 @@ mod tests {
         );
         let options = object_with(group_by(), "groupSize", case.0);
         let result = index
-            .search_vector(n("vec"), vec![1.0, 0.0], None, None, None, Some(options))
+            .search_vector(
+                n("vec"),
+                vec![1.0, 0.0],
+                None,
+                None,
+                None,
+                Some(options),
+                None,
+            )
             .await;
         check(
             &mut m,
@@ -3387,7 +3493,7 @@ mod tests {
         );
         let options = object_with(rescore(), "windowSize", case.0);
         let result = index
-            .search_vector_text(n("vec"), n("rust"), None, None, Some(options), None)
+            .search_vector_text(n("vec"), n("rust"), None, None, Some(options), None, None)
             .await;
         check(
             &mut m,
@@ -3479,6 +3585,8 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
+                None,
             )
         };
         let default = ids(search(None).await.unwrap());
@@ -3546,6 +3654,8 @@ mod tests {
                 None,
                 None,
                 track,
+                None,
+                None,
                 None,
             )
             .await
@@ -3958,6 +4068,8 @@ mod tests {
                     None,
                     None,
                     None,
+                    None,
+                    None,
                 )
                 .await;
             ids(response.unwrap())
@@ -4124,6 +4236,8 @@ mod tests {
             index.search(
                 q.to_string(),
                 Some(20.0),
+                None,
+                None,
                 None,
                 None,
                 None,
@@ -4717,6 +4831,8 @@ mod tests {
                 None,
                 total.then_some(JsValue::TRUE),
                 spell_correction,
+                None,
+                None,
             )
             .await
             .map(|response| serde_wasm_bindgen::from_value(response).unwrap())
@@ -5189,6 +5305,8 @@ mod tests {
                 Some(fusion.unchecked_into()),
                 None,
                 None,
+                None,
+                None,
             )
             .await
     }
@@ -5199,6 +5317,9 @@ mod tests {
                                  `tag`, `cssClass`, `requireFieldMatch`";
         const RESCORE: &str = "expected one of `field`, `vectors`, `text`, `windowSize`";
         const GROUP_BY: &str = "expected `field` or `groupSize`";
+        const SORT_BY: &str = "expected one of `field`, `order`, `center`";
+        const DISTANCE: &str = "expected `field` or `center`";
+        const CENTER: &str = "expected one of `lat`, `lon`, `x`, `y`, `z`";
         let index = text_index().await;
         let object = |value: serde_json::Value| Some(highlight_object(value));
         let highlight = || object(json!({ "fields": ["body"], "tagg": "b" }));
@@ -5206,6 +5327,24 @@ mod tests {
         let group_by = || object(json!({ "field": "_id", "groupsize": 2 }));
         let search =
             |fusion: serde_json::Value| search_with_fusion(&index, highlight_object(fusion).into());
+        // Issue #2143.
+        let sorted = |sort_by: Option<js_sys::Object>, distance: Option<js_sys::Object>| {
+            index.search(
+                "body:rust".into(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                sort_by,
+                distance,
+            )
+        };
+        let distance = || object(json!({ "field": "p", "center": {}, "unit": "km" }));
+        let misspelled = || object(json!({ "field": "p", "center": { "lat": 1, "lng": 2 } }));
         // An `rrf` without a prototype, which `instanceof Object` misses.
         let bare_rrf: js_sys::Object = js_sys::Object::create(&JsValue::NULL.unchecked_into());
         for (key, value) in [("k", 60.0), ("window", 10.0)] {
@@ -5232,6 +5371,8 @@ mod tests {
                         None,
                         None,
                         None,
+                        None,
+                        None,
                     )
                     .await,
                 unknown_key("Index.search", "tagg", "highlight", HIGHLIGHT),
@@ -5245,6 +5386,8 @@ mod tests {
                         None,
                         None,
                         rescore(),
+                        None,
+                        None,
                         None,
                         None,
                         None,
@@ -5263,6 +5406,8 @@ mod tests {
                         None,
                         None,
                         group_by(),
+                        None,
+                        None,
                         None,
                         None,
                         None,
@@ -5302,6 +5447,40 @@ mod tests {
                 ),
             ),
             (
+                "search sortBy",
+                sorted(object(json!({ "field": "p", "ordr": "desc" })), None).await,
+                unknown_key("Index.search", "ordr", "sortBy", SORT_BY),
+            ),
+            (
+                "search sortBy.center",
+                sorted(misspelled(), None).await,
+                unknown_key("Index.search", "lng", "sortBy.center", CENTER),
+            ),
+            (
+                "search distance",
+                sorted(None, distance()).await,
+                unknown_key("Index.search", "unit", "distance", DISTANCE),
+            ),
+            (
+                "search distance.center",
+                sorted(None, misspelled()).await,
+                unknown_key("Index.search", "lng", "distance.center", CENTER),
+            ),
+            (
+                "searchVector distance",
+                index
+                    .search_vector("v".into(), vec![1.0], None, None, None, None, distance())
+                    .await,
+                unknown_key("Index.searchVector", "unit", "distance", DISTANCE),
+            ),
+            (
+                "searchVectorText distance",
+                index
+                    .search_vector_text("v".into(), "t".into(), None, None, None, None, distance())
+                    .await,
+                unknown_key("Index.searchVectorText", "unit", "distance", DISTANCE),
+            ),
+            (
                 "searchTerm highlight",
                 index
                     .search_term("body".into(), "rust".into(), None, None, highlight())
@@ -5318,28 +5497,28 @@ mod tests {
             (
                 "searchVector rescore",
                 index
-                    .search_vector("v".into(), vec![1.0], None, None, rescore(), None)
+                    .search_vector("v".into(), vec![1.0], None, None, rescore(), None, None)
                     .await,
                 unknown_key("Index.searchVector", "windowsize", "rescore", RESCORE),
             ),
             (
                 "searchVector groupBy",
                 index
-                    .search_vector("v".into(), vec![1.0], None, None, None, group_by())
+                    .search_vector("v".into(), vec![1.0], None, None, None, group_by(), None)
                     .await,
                 unknown_key("Index.searchVector", "groupsize", "groupBy", GROUP_BY),
             ),
             (
                 "searchVectorText rescore",
                 index
-                    .search_vector_text("v".into(), "t".into(), None, None, rescore(), None)
+                    .search_vector_text("v".into(), "t".into(), None, None, rescore(), None, None)
                     .await,
                 unknown_key("Index.searchVectorText", "windowsize", "rescore", RESCORE),
             ),
             (
                 "searchVectorText groupBy",
                 index
-                    .search_vector_text("v".into(), "t".into(), None, None, None, group_by())
+                    .search_vector_text("v".into(), "t".into(), None, None, None, group_by(), None)
                     .await,
                 unknown_key("Index.searchVectorText", "groupsize", "groupBy", GROUP_BY),
             ),
@@ -5363,6 +5542,8 @@ mod tests {
         let fusion =
             highlight_object(json!({ "rrf": { "k": 60, "window": null }, "linear": null }));
         let group_by = highlight_object(json!({ "field": "_id", "size": null }));
+        let sort_by =
+            js_object(json!({ "field": "_id", "ordr": null, "order": null, "center": null }));
         let response = index
             .search(
                 "body:rust".to_string(),
@@ -5373,6 +5554,8 @@ mod tests {
                 Some(group_by),
                 Some(fusion),
                 None,
+                None,
+                Some(sort_by),
                 None,
             )
             .await
@@ -5400,6 +5583,8 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
+                None,
             )
             .await
             .unwrap_err()
@@ -5422,6 +5607,17 @@ mod tests {
                 error.starts_with("Invalid fusion options: Error: invalid type"),
                 "{name}: {error}"
             );
+        }
+        // Issue #2143.
+        for value in [JsValue::from_f64(5.0), JsValue::from_str("year")] {
+            let options = || Some(value.clone().unchecked_into());
+            let sort_by = crate::sort::parse_sort_by_options(options(), "test").unwrap_err();
+            let distance = crate::sort::parse_distance_options(options(), "test").unwrap_err();
+            for (name, error) in [("sortBy", sort_by), ("distance", distance)] {
+                let error = error.as_string().unwrap_or_default();
+                let expected = format!("Invalid {name} options: Error: invalid type");
+                assert!(error.starts_with(&expected), "{value:?}: {error}");
+            }
         }
     }
 
@@ -6075,7 +6271,8 @@ mod tests {
 
     /// Pass `options` to `kind` (`highlight`, `suggest`, ...) of `index`, or
     /// to its parser for the options a lexical index cannot search with
-    /// (`rescore`, `groupBy`, `fusion`): `Ok` if taken, else the error.
+    /// (`rescore`, `groupBy`, `fusion`, `sortBy`, `distance`): `Ok` if
+    /// taken, else the error.
     async fn pass_options(
         index: &WasmIndex,
         kind: &str,
@@ -6093,6 +6290,8 @@ mod tests {
                 None,
                 None,
                 spell,
+                None,
+                None,
             )
         };
         match kind {
@@ -6121,6 +6320,12 @@ mod tests {
             "fusion" => crate::search::parse_fusion_options(Some(options), "test")
                 .map(drop)
                 .map_err(error),
+            "sortBy" => crate::sort::parse_sort_by_options(Some(options), "test")
+                .map(drop)
+                .map_err(error),
+            "distance" => crate::sort::parse_distance_options(Some(options), "test")
+                .map(drop)
+                .map_err(error),
             _ => unreachable!("{kind}"),
         }
     }
@@ -6136,6 +6341,8 @@ mod tests {
         let flat = |own: serde_json::Value, declared: serde_json::Value| -> Make {
             Box::new(move |own_declared| with_declared(own.clone(), declared.clone(), own_declared))
         };
+        // Issue #2143: a `z` beside `lat` and `lon` is refused.
+        let point = |own| with_declared(json!({"lat": 1, "lon": 2}), json!({"z": 3}), own);
         let cases: Vec<(&str, &str, Make)> = vec![
             (
                 "highlight",
@@ -6171,6 +6378,21 @@ mod tests {
                         with_declared(json!({}), json!({"k": "x"}), own_declared),
                     )
                 }),
+            ),
+            (
+                "sortBy",
+                "sortBy",
+                flat(json!({"field": "year"}), json!({"order": "down"})),
+            ),
+            (
+                "sortBy.center",
+                "sortBy",
+                Box::new(move |own| nesting(json!({"field": "p"}), "center", point(own))),
+            ),
+            (
+                "distance.center",
+                "distance",
+                Box::new(move |own| nesting(json!({"field": "p"}), "center", point(own))),
             ),
             (
                 "suggest",
@@ -6281,6 +6503,8 @@ mod tests {
                     None,
                     None,
                     None,
+                    None,
+                    None,
                 )
                 .await
                 .expect("search must succeed"),
@@ -6306,6 +6530,8 @@ mod tests {
                 None,
                 None,
                 Some(highlight),
+                None,
+                None,
                 None,
                 None,
                 None,
@@ -6386,6 +6612,402 @@ mod tests {
             schema
                 .add_embedder("e".to_string(), precomputed.into())
                 .is_ok()
+        );
+    }
+
+    // ── Sorting and distances (Issue #2143) ────────────────────────────────
+
+    /// A place of the sorting tests: its id, kind and year, how many degrees
+    /// north of the center each of its points is, its position in meters from
+    /// the origin and its vector.
+    type SortPlace = (
+        &'static str,
+        &'static str,
+        i64,
+        &'static [f64],
+        Option<[f64; 3]>,
+        [f64; 2],
+    );
+
+    /// The places, in none of the orders the tests expect. "twin" has two
+    /// points, and "nowhere" has none.
+    const SORT_PLACES: [SortPlace; 6] = [
+        (
+            "far",
+            "cafe",
+            2002,
+            &[0.1],
+            Some([0.0, 0.0, 300.0]),
+            [1.0, 0.0],
+        ),
+        (
+            "near",
+            "cafe",
+            2003,
+            &[0.001],
+            Some([3.0, 4.0, 0.0]),
+            [0.0, 1.0],
+        ),
+        ("nowhere", "cafe", 2000, &[], None, [0.9, 0.1]),
+        (
+            "twin",
+            "cafe",
+            2004,
+            &[1.0, 0.05],
+            Some([2000.0, 0.0, 0.0]),
+            [0.5, 0.5],
+        ),
+        (
+            "mid",
+            "cafe",
+            2001,
+            &[0.01],
+            Some([0.0, 30.0, 40.0]),
+            [0.6, 0.4],
+        ),
+        (
+            "bar",
+            "bar",
+            1999,
+            &[0.0],
+            Some([0.0, 0.0, 0.0]),
+            [0.1, 0.9],
+        ),
+    ];
+
+    const NEAREST_FIRST: [&str; 5] = ["near", "mid", "twin", "far", "nowhere"];
+    const FARTHEST_FIRST: [&str; 5] = ["far", "twin", "mid", "near", "nowhere"];
+    const BY_YEAR: [&str; 5] = ["nowhere", "mid", "far", "near", "twin"];
+
+    /// The distance in meters of a place from the center.
+    fn from_center(id: &str) -> Option<f64> {
+        let degrees: f64 = match id {
+            "near" => 0.001,
+            "mid" => 0.01,
+            "twin" => 0.05,
+            "far" => 0.1,
+            _ => return None,
+        };
+        Some(6_371_000.0 * degrees.to_radians())
+    }
+
+    /// The distance in meters of a place from the origin.
+    fn from_origin(id: &str) -> Option<f64> {
+        match id {
+            "near" => Some(5.0),
+            "mid" => Some(50.0),
+            "far" => Some(300.0),
+            "twin" => Some(2000.0),
+            _ => None,
+        }
+    }
+
+    /// The `sortBy` or `distance` of the field `location` from the center.
+    fn by_location() -> serde_json::Value {
+        json!({ "field": "location", "center": { "lat": 10, "lon": 30 } })
+    }
+
+    /// The `sortBy` or `distance` of the field `position` from the origin.
+    fn by_position() -> serde_json::Value {
+        json!({ "field": "position", "center": { "x": 0, "y": 0, "z": 0 } })
+    }
+
+    async fn sort_index() -> WasmIndex {
+        let mut schema = WasmSchema::new();
+        schema
+            .add_text_field(
+                "kind".to_string(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        schema
+            .add_integer_field("year".to_string(), None, None, None, None)
+            .unwrap();
+        schema
+            .add_geo_field("location".to_string(), None, None, Some(true), None)
+            .unwrap();
+        schema
+            .add_geo_field("unstored".to_string(), Some(false), None, None, None)
+            .unwrap();
+        schema
+            .add_geo3d_field("position".to_string(), None, None, None, None)
+            .unwrap();
+        // The callback embeds any query text as [1, 0].
+        let config = js_object(json!({ "type": "callback" }));
+        let embed = js_sys::Function::new_with_args("text", "return Promise.resolve([1, 0]);");
+        js_sys::Reflect::set(&config, &JsValue::from_str("embed"), &embed).unwrap();
+        let embedder = "query".to_string();
+        schema
+            .add_embedder(embedder.clone(), config.into())
+            .unwrap();
+        schema
+            .add_flat_field("vec".to_string(), 2.0, None, Some(embedder), None, None)
+            .unwrap();
+        let index = WasmIndex::create(Some(schema), None, None, None)
+            .await
+            .unwrap();
+        for (id, kind, year, degrees, position, vec) in SORT_PLACES {
+            let mut doc = json!({ "kind": kind, "year": year, "vec": vec });
+            if let Some([x, y, z]) = position {
+                let point = |d: &f64| json!({ "lat": 10.0 + d, "lon": 30 });
+                doc["location"] = degrees.iter().map(point).collect();
+                doc["unstored"] = point(&degrees[0]);
+                doc["position"] = json!({ "x": x, "y": y, "z": z });
+            }
+            index
+                .put_document(id.to_string(), plain(doc))
+                .await
+                .unwrap();
+            // Two segments, so that the order is merged from both.
+            if id == "nowhere" {
+                index.commit().await.unwrap();
+            }
+        }
+        index.commit().await.unwrap();
+        index
+    }
+
+    /// `Index.search` of `query` with only `sortBy` and `distance`; an error
+    /// as its string.
+    async fn sorted(
+        index: &WasmIndex,
+        query: &str,
+        sort_by: Option<serde_json::Value>,
+        distance: Option<serde_json::Value>,
+    ) -> Result<serde_json::Value, String> {
+        index
+            .search(
+                query.to_string(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                sort_by.map(js_object),
+                distance.map(js_object),
+            )
+            .await
+            .map(results_json)
+            .map_err(|e| e.as_string().unwrap_or_default())
+    }
+
+    /// The results are those of `ids`, in this order, at the distances that
+    /// `expected` gives.
+    fn assert_distances(
+        results: &serde_json::Value,
+        ids: &[&str],
+        expected: impl Fn(&str) -> Option<f64>,
+    ) {
+        let results = results.as_array().unwrap();
+        let found: Vec<&str> = results.iter().map(|r| r["id"].as_str().unwrap()).collect();
+        assert_eq!(found, ids);
+        for (result, id) in results.iter().zip(ids) {
+            // The key is there, `null` without a distance.
+            let distance = result.get("distance").expect("a result has a distance");
+            match expected(id) {
+                Some(expected) => {
+                    let distance = distance.as_f64().unwrap();
+                    assert!((distance - expected).abs() < 1e-6, "{id}: {distance}");
+                }
+                None => assert!(distance.is_null(), "{id}: {distance}"),
+            }
+        }
+    }
+
+    #[wasm_bindgen_test]
+    async fn sort_by_a_center_orders_by_distance() {
+        let index = sort_index().await;
+        let sort = async |by| sorted(&index, "kind:cafe", Some(by), None).await.unwrap();
+        assert_distances(&sort(by_location()).await, &NEAREST_FIRST, from_center);
+        // "twin" counts with its closest point, and "nowhere" is still last.
+        let mut farthest = by_location();
+        farthest["order"] = json!("desc");
+        assert_distances(&sort(farthest).await, &FARTHEST_FIRST, from_center);
+        // A Geo3d field is measured in a straight line.
+        assert_distances(
+            &sort(by_position()).await,
+            &["near", "mid", "far", "twin", "nowhere"],
+            from_origin,
+        );
+    }
+
+    #[wasm_bindgen_test]
+    async fn sort_by_a_field_orders_by_its_value() {
+        let index = sort_index().await;
+        let mut descending = BY_YEAR;
+        descending.reverse();
+        for (order, expected) in [
+            (json!(null), BY_YEAR),
+            (json!("ASC"), BY_YEAR),
+            (json!("desc"), descending),
+        ] {
+            let by = json!({ "field": "year", "order": order, "center": null });
+            let results = sorted(&index, "kind:cafe", Some(by), None).await.unwrap();
+            assert_distances(&results, &expected, |_| None);
+        }
+    }
+
+    #[wasm_bindgen_test]
+    async fn a_distance_does_not_order_the_results() {
+        let index = sort_index().await;
+        let plain = sorted(&index, "kind:cafe", None, None).await.unwrap();
+        let order: Vec<&str> = plain
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_str().unwrap())
+            .collect();
+        assert_ne!(order, NEAREST_FIRST);
+        assert_distances(&plain, &order, |_| None);
+        let results = sorted(&index, "kind:cafe", None, Some(by_location()))
+            .await
+            .unwrap();
+        assert_distances(&results, &order, from_center);
+
+        // The distance asked for wins over the one from the sort's center.
+        let results = sorted(
+            &index,
+            "kind:cafe",
+            Some(by_location()),
+            Some(by_position()),
+        )
+        .await
+        .unwrap();
+        assert_distances(&results, &NEAREST_FIRST, from_origin);
+    }
+
+    /// The vector searches, which cannot be sorted, take a distance too, and
+    /// so do the hits of a group.
+    #[wasm_bindgen_test]
+    async fn a_vector_search_returns_a_distance() {
+        let index = sort_index().await;
+        let vec = || "vec".to_string();
+        let distance = || Some(js_object(by_location()));
+        let limit = Some(3.0);
+        let by_vector = index
+            .search_vector(vec(), vec![1.0, 0.0], limit, None, None, None, distance())
+            .await;
+        let by_text = index
+            .search_vector_text(vec(), "q".into(), limit, None, None, None, distance())
+            .await;
+        for response in [by_vector, by_text] {
+            let results = results_json(response.unwrap());
+            assert_distances(&results, &["far", "nowhere", "mid"], from_center);
+        }
+
+        let group_by = Some(js_object(json!({ "field": "kind", "groupSize": 3 })));
+        let response = index
+            .search_vector(
+                vec(),
+                vec![1.0, 0.0],
+                None,
+                None,
+                None,
+                group_by,
+                distance(),
+            )
+            .await;
+        let results = results_json(response.unwrap());
+        assert_eq!(results[0]["id"], "far");
+        let inner_hits = &results[0]["innerHits"];
+        assert_distances(inner_hits, &["nowhere", "mid"], from_center);
+    }
+
+    #[wasm_bindgen_test]
+    async fn a_sort_by_or_a_distance_it_cannot_use_is_refused() {
+        const SHAPE: &str = "must be { lat, lon } for a Geo field or { x, y, z } for a Geo3d field";
+        let index = sort_index().await;
+        let center = |center: serde_json::Value| json!({ "field": "location", "center": center });
+        // Only the sort is given, or only the distance.
+        let sorts = [
+            (
+                json!({ "field": "year", "order": "down" }),
+                "Index.search: sortBy.order must be \"asc\" or \"desc\", got \"down\"".to_string(),
+            ),
+            (
+                center(json!({ "lat": 1 })),
+                format!("Index.search: sortBy.center {SHAPE}"),
+            ),
+            (
+                center(json!({ "lat": 1, "lon": 2, "x": 3 })),
+                format!("Index.search: sortBy.center {SHAPE}"),
+            ),
+            (
+                json!({ "center": { "lat": 1, "lon": 2 } }),
+                "Invalid sortBy options: ".to_string(),
+            ),
+            (
+                center(json!("tokyo")),
+                "Invalid sortBy options: ".to_string(),
+            ),
+            (
+                json!({ "field": "yaer" }),
+                "unknown field 'yaer'".to_string(),
+            ),
+            (json!({ "field": "location" }), "give a center".to_string()),
+            (
+                json!({ "field": "unstored", "center": { "lat": 1, "lon": 2 } }),
+                "is not stored".to_string(),
+            ),
+            (
+                json!({ "field": "position", "center": { "lat": 1, "lon": 2 } }),
+                "is a Geo3d field".to_string(),
+            ),
+            (
+                center(json!({ "lat": 95, "lon": 0 })),
+                "latitude must be between -90 and 90, got 95".to_string(),
+            ),
+        ];
+        let distances = [
+            (
+                json!({ "field": "position", "center": { "x": 1, "y": 2 } }),
+                format!("Index.search: distance.center {SHAPE}"),
+            ),
+            (
+                json!({ "field": "location" }),
+                "Invalid distance options: ".to_string(),
+            ),
+            (
+                json!({ "field": "year", "center": { "lat": 1, "lon": 2 } }),
+                "holds no points".to_string(),
+            ),
+        ];
+        let cases = sorts
+            .into_iter()
+            .map(|(by, message)| (Some(by), None, message))
+            .chain(
+                distances
+                    .into_iter()
+                    .map(|(from, message)| (None, Some(from), message)),
+            );
+        let mut wrong = Vec::new();
+        for (sort_by, distance, message) in cases {
+            let label = format!("{sort_by:?}, {distance:?}");
+            match sorted(&index, "kind:cafe", sort_by, distance).await {
+                Err(error) if error.contains(&message) => {}
+                other => wrong.push(format!("{label}: {other:?}, expected {message}")),
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+
+        // A query with a vector part is ordered by score.
+        let error = sorted(&index, "kind:cafe vec:\"q\"", Some(by_location()), None)
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains("cannot be combined with a vector query"),
+            "{error}"
         );
     }
 }

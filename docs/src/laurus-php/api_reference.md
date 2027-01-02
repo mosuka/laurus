@@ -34,8 +34,8 @@ new \Laurus\Index(?string $path = null, ?Schema $schema = null, ?WalSyncPolicy $
 | `deleteDocuments(string $id): void` | Delete all versions for the given ID. |
 | `commit(): void` | Flush buffered writes and make all pending changes searchable. |
 | `flushWal(): void` | Force a durable WAL barrier on demand. Synchronously fsyncs any unsynced WAL records. Useful when running under a group-commit policy (see below). |
-| `search(mixed $query, int $limit = 10, int $offset = 0, ?array $highlight = null, ?LateInteractionRescore $rescore = null, ?GroupBy $groupBy = null, int\|bool\|null $trackTotalHits = null, ?array $spellCorrection = null): SearchResponse` | Execute a search query. Returns a [`SearchResponse`](#searchresponse) whose `getResults()` is the page of `SearchResult`. `$trackTotalHits` asks for the total hit count (Issue #1472); see [Total hits](#total-hits). `$spellCorrection` corrects the spelling of the query string when the search finds few documents (Issue #1960); see [Spell correction](#spell-correction). `$rescore` reorders the top results by late-interaction MaxSim against a multi-vector field (Issue #1351); see [LateInteractionRescore](#lateinteractionrescore). Any other object as `$rescore` throws `\TypeError`. `$groupBy` groups the results by a field's value (Issue #1297), and `$limit`/`$offset` then count groups; see [GroupBy](#groupby). When `$query` is a `SearchRequest`, the request's own `$limit`/`$offset`/`$highlight`/`$rescore`/`$groupBy`/`$trackTotalHits`/`$spellCorrection` are used and the other arguments are ignored, though they are still checked. A negative `$limit` or `$offset` throws `\ValueError` (Issue #1609). |
-| `searchBatch(array $queries, int $limit = 10, int $offset = 0, ?array $highlight = null, ?GroupBy $groupBy = null, int\|bool\|null $trackTotalHits = null, ?array $spellCorrection = null): array` | Execute multiple independent searches in one call. Each query is dispatched in parallel on the underlying tokio runtime. Returns an array of [`SearchResponse`](#searchresponse): `responses[i]` is the response of `queries[i]`, with its own `getTotalHits()` and `getSpellCorrection()`. Empty input returns `[]`. `$highlight`, `$groupBy`, `$trackTotalHits` and `$spellCorrection` apply identically to every query in the batch, except that a `SearchRequest` element uses its own. There is no `$rescore` parameter; a `SearchRequest` element is rescored by its own `$rescore`. A negative `$limit` or `$offset` throws `\ValueError`, even when `$queries` is empty (Issue #1609). A query that cannot be converted or that the engine rejects throws the exception `search` throws for it, of the same class and code, with the query's position among the elements (whatever the array's keys) in front of the message: `queries[1]: ...` (Issue #1627). |
+| `search(mixed $query, int $limit = 10, int $offset = 0, ?array $highlight = null, ?LateInteractionRescore $rescore = null, ?GroupBy $groupBy = null, int\|bool\|null $trackTotalHits = null, ?array $spellCorrection = null, ?SortBy $sortBy = null, ?DistanceFrom $distance = null): SearchResponse` | Execute a search query. Returns a [`SearchResponse`](#searchresponse) whose `getResults()` is the page of `SearchResult`. `$trackTotalHits` asks for the total hit count (Issue #1472); see [Total hits](#total-hits). `$spellCorrection` corrects the spelling of the query string when the search finds few documents (Issue #1960); see [Spell correction](#spell-correction). `$rescore` reorders the top results by late-interaction MaxSim against a multi-vector field (Issue #1351); see [LateInteractionRescore](#lateinteractionrescore). Any other object as `$rescore` throws `\TypeError`. `$groupBy` groups the results by a field's value (Issue #1297), and `$limit`/`$offset` then count groups; see [GroupBy](#groupby). `$sortBy` orders the results by a field's value or by distance, and `$distance` returns each result's distance from a point (Issue #2143); see [SortBy](#sortby) and [DistanceFrom](#distancefrom). When `$query` is a `SearchRequest`, the request's own `$limit`/`$offset`/`$highlight`/`$rescore`/`$groupBy`/`$trackTotalHits`/`$spellCorrection`/`$sortBy`/`$distance` are used and the other arguments are ignored, though they are still checked. A negative `$limit` or `$offset` throws `\ValueError` (Issue #1609). |
+| `searchBatch(array $queries, int $limit = 10, int $offset = 0, ?array $highlight = null, ?GroupBy $groupBy = null, int\|bool\|null $trackTotalHits = null, ?array $spellCorrection = null, ?SortBy $sortBy = null, ?DistanceFrom $distance = null): array` | Execute multiple independent searches in one call. Each query is dispatched in parallel on the underlying tokio runtime. Returns an array of [`SearchResponse`](#searchresponse): `responses[i]` is the response of `queries[i]`, with its own `getTotalHits()` and `getSpellCorrection()`. Empty input returns `[]`. `$highlight`, `$groupBy`, `$trackTotalHits`, `$spellCorrection`, `$sortBy` and `$distance` apply identically to every query in the batch, except that a `SearchRequest` element uses its own. There is no `$rescore` parameter; a `SearchRequest` element is rescored by its own `$rescore`. A negative `$limit` or `$offset` throws `\ValueError`, even when `$queries` is empty (Issue #1609). A query that cannot be converted or that the engine rejects throws the exception `search` throws for it, of the same class and code, with the query's position among the elements (whatever the array's keys) in front of the message: `queries[1]: ...` (Issue #1627). |
 | `stats(): array` | Return index statistics (`"documentCount"`, `"vectorFields"`). |
 | `suggest(string $field, string $text, ?int $numSug = null, ?string $suggestMode = null, ...): array` | Suggest spelling corrections for each word of a text from the terms of an indexed Text field (Issue #1945). See [Spelling suggestions](#spelling-suggestions). |
 | `suggestPhrase(string $field, string $text, ?int $size = null, ..., mixed $smoothing = null, ...): array` | Suggest corrections of a whole text from a field of shingles, as Elasticsearch's phrase suggester does (Issue #2004). See [Phrase suggestions](#phrase-suggestions). |
@@ -898,6 +898,8 @@ new \Laurus\SearchRequest(
     ?GroupBy $groupBy = null,
     int|bool|null $trackTotalHits = null,
     ?array $spellCorrection = null,
+    ?SortBy $sortBy = null,
+    ?DistanceFrom $distance = null,
 )
 ```
 
@@ -915,8 +917,10 @@ new \Laurus\SearchRequest(
 | `$groupBy` | A `GroupBy` that groups the results (Issue #1297); any other value throws `\TypeError`. See [GroupBy](#groupby). As with `$highlight`, pass every earlier parameter too. |
 | `$trackTotalHits` | How many matches to count for the response's `getTotalHits()` (Issue #1472), read as `Index->search()`'s; see [Total hits](#total-hits). Another value throws `\TypeError` or `\ValueError` when the request is constructed. |
 | `$spellCorrection` | Corrects the spelling of `$query`, a DSL string, read as `Index->search()`'s (Issue #1960); see [Spell correction](#spell-correction). An array it cannot read throws when the request is constructed. |
+| `$sortBy` | A `SortBy` that orders the results (Issue #2143); any other value throws `\TypeError`. See [SortBy](#sortby). |
+| `$distance` | A `DistanceFrom` that returns each result's distance from a point (Issue #2143); any other value throws `\TypeError`. See [DistanceFrom](#distancefrom). |
 
-When a `SearchRequest` is passed to `Index->search()`, its own `$limit`, `$offset`, `$highlight`, `$rescore`, `$groupBy`, `$trackTotalHits` and `$spellCorrection` are used; `search`'s other arguments are ignored.
+When a `SearchRequest` is passed to `Index->search()`, its own `$limit`, `$offset`, `$highlight`, `$rescore`, `$groupBy`, `$trackTotalHits`, `$spellCorrection`, `$sortBy` and `$distance` are used; `search`'s other arguments are ignored.
 
 ---
 
@@ -1029,6 +1033,98 @@ $results = $index->search($request)->getResults();
 
 ---
 
+## SortBy
+
+Orders the search results by the value of a field, or by the distance of its points from a center, instead of by score (Issue #2143). Pass it as the `$sortBy` argument of `Index->search()` or `Index->searchBatch()`, or as `SearchRequest`'s `$sortBy`.
+
+```php
+new \Laurus\SortBy(string $field, ?string $order = null, mixed $center = null)
+```
+
+| Parameter | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `$field` | `string` | -- | Without a `$center`, `_id` or a stored field that holds neither points nor vectors. With one, a stored Geo or Geo3d field. |
+| `$order` | `string\|null` | `null` (`"asc"`) | `"asc"` (the nearest first with a `$center`) or `"desc"`, in any case. |
+| `$center` | `array\|null` | `null` | The point to sort by the distance from, as a document has it: an array with the keys `'lat'` and `'lon'` for a Geo field, or `'x'`, `'y'` and `'z'` for a Geo3d one. |
+
+### Methods
+
+| Method | Description |
+| :--- | :--- |
+| `getField(): string` | Return the field to sort by. |
+| `getOrder(): string` | Return `"asc"` or `"desc"`. |
+| `getCenter(): ?array` | Return the point the distances are from. |
+| `__toString(): string` | Return a representation such as `SortBy(field='year', order='asc', center=null)`. |
+
+### Results and errors
+
+With a `$center`, `getDistance()` of each `SearchResult` returns its distance in meters. A document with several points counts with the closest, and one without a point comes last in both orders, without a distance. A search with a vector query is ordered by score and cannot be sorted. See [Sorting by Distance](../concepts/search/lexical_search.md#sorting-by-distance) for how the distance is measured, and for when a [`GeoNearestQuery`](#geonearestquery) is the better choice.
+
+- The constructor throws `\ValueError` for another `$order` and for a `$center` out of range, and `\TypeError` for a `$center` that is not an array with those keys or has a coordinate that is not a number.
+- `Index->search()`, `Index->searchBatch()` and `SearchRequest` throw `\TypeError` (`sortBy must be a Laurus\SortBy`) for any other `$sortBy` value.
+- The field is checked by the engine when searching, before any search runs, which throws `\ValueError` with a message containing `sort_by: ...` when it is unknown or not stored, holds points but no `$center` is given, or holds something else than the `$center` is for, and when the search has a vector query.
+
+### Example
+
+```php
+$schema = new Laurus\Schema();
+$schema->addTextField("category");
+$schema->addIntegerField("opened");
+$schema->addGeoField("location");
+
+$index = new Laurus\Index(null, $schema);
+$index->putDocument("ginza", ["category" => "cafe", "opened" => 2023, "location" => ["lat" => 35.6717, "lon" => 139.765]]);
+$index->putDocument("ueno", ["category" => "cafe", "opened" => 2019, "location" => ["lat" => 35.7141, "lon" => 139.7774]]);
+$index->putDocument("online", ["category" => "cafe", "opened" => 2021]);
+$index->putDocument("marunouchi", ["category" => "cafe", "opened" => 2015, "location" => ["lat" => 35.682, "lon" => 139.765]]);
+$index->commit();
+
+// The nearest to Tokyo Station first.
+$tokyoStation = ["lat" => 35.6812, "lon" => 139.7671];
+$nearest = new Laurus\SortBy("location", center: $tokyoStation);
+foreach ($index->search("category:cafe", sortBy: $nearest)->getResults() as $result) {
+    echo $result->getId(), " ", json_encode($result->getDistance()), "\n";
+}
+// marunouchi 209.49688969506573
+// ginza 1073.2472049841074
+// ueno 3774.7006110803723
+// online null
+
+// The newest first.
+$newest = new Laurus\SortBy("opened", order: "desc");
+foreach ($index->search("category:cafe", sortBy: $newest)->getResults() as $result) {
+    echo $result->getId(), "\n";
+}
+// ginza
+// online
+// ueno
+// marunouchi
+```
+
+---
+
+## DistanceFrom
+
+Returns with each search result the distance of a field's points from a center, in meters, from `SearchResult->getDistance()` (Issue #2143). It does not order the results, and works with any search, one with a vector query included. Pass it as the `$distance` argument of `Index->search()` or `Index->searchBatch()`, or as `SearchRequest`'s `$distance`.
+
+```php
+new \Laurus\DistanceFrom(string $field, mixed $center)
+```
+
+`$field` is a stored Geo or Geo3d field, and `$center` a point as [`SortBy`](#sortby) takes it, with the same errors. `getField()`, `getCenter()` and `__toString()` return them as `SortBy`'s do. A `SortBy` with a `$center` returns its distances without a `DistanceFrom`; with both, the results have the distance that `DistanceFrom` asks for.
+
+```php
+// The index of the SortBy example: its results stay in the order of their scores.
+$fromStation = new Laurus\DistanceFrom("location", $tokyoStation);
+foreach ($index->search("category:cafe", limit: 2, distance: $fromStation)->getResults() as $result) {
+    echo $result->getId(), " ", json_encode($result->getDistance()), "\n";
+}
+// ginza 1073.2472049841074
+// ueno 3774.7006110803723
+```
+
+---
+
 ## SearchResponse
 
 Returned by `Index->search()`, and for each query by `Index->searchBatch()` (Issue #1472).
@@ -1075,11 +1171,14 @@ $result->getDocument()    // array|null -- Retrieved field values, or null if no
 $result->getHighlights()  // array    -- Highlighted fragments per requested field
 $result->getGroupKey()    // mixed    -- With $groupBy, the group's value
 $result->getInnerHits()   // array    -- With $groupBy, the group's next best hits
+$result->getDistance()    // float|null -- With $distance, or a $sortBy with a center, in meters
 ```
 
 `getHighlights()` maps each field named in `$highlight` to its highlighted fragments (best first); a field that did not highlight is absent from the array, and it returns `[]` when `$highlight` was not requested. See [Highlighting](#highlighting).
 
 With `$groupBy`, `getGroupKey()` returns the value the result's group shares (a `string`, `int`, `float` or `bool`, or a datetime as an RFC 3339 `string`; `null` for a hit without a value) and `getInnerHits()` returns the group's next best `SearchResult`s in ranking order, each with the same group key and no inner hits of its own. An ungrouped search returns `null` and `[]`. See [GroupBy](#groupby).
+
+With `$distance`, or a `$sortBy` with a `$center`, `getDistance()` returns how far the closest point of the document is from the center, in meters, in the inner hits of a group too. It returns `null` for a document without a point, and when neither was given. See [DistanceFrom](#distancefrom) and [SortBy](#sortby).
 
 ---
 

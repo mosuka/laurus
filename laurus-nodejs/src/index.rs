@@ -20,6 +20,10 @@ use crate::search::{
     js_highlight_options_to_core, js_rescore_options_to_core, limit_and_offset,
     to_js_search_response,
 };
+use crate::sort::{
+    JsDistanceFromOptions, JsSortByOptions, js_distance_from_options_to_core,
+    js_sort_by_options_to_core,
+};
 use crate::spell_correction::spell_correction_from_js;
 use crate::suggest::{JsSuggestResponse, suggest_request, to_js_suggest_response};
 use crate::wal::JsWalSyncPolicy;
@@ -405,6 +409,16 @@ impl JsIndex {
     ///   search finds few documents (Issue #1960): `SpellCorrectionOptions`,
     ///   such as `{ replaceBelow: 1 }`; `{}` corrects with the defaults
     ///   (`laurus/spelling_correction.md`).
+    /// * `sort_by` - Order the results by the value of a field, e.g.
+    ///   `{ field: "year", order: "desc" }`, or by the distance of its points
+    ///   from a center, e.g.
+    ///   `{ field: "location", center: { lat: 35.68, lon: 139.77 } }`,
+    ///   instead of by score (Issue #2143). It cannot be combined with a
+    ///   vector query.
+    /// * `distance` - Return with each result the distance in meters of a
+    ///   field's points from a center, whatever the results are ordered by,
+    ///   e.g. `{ field: "location", center: { lat: 35.68, lon: 139.77 } }`
+    ///   (Issue #2143).
     ///
     /// # Returns
     ///
@@ -417,15 +431,19 @@ impl JsIndex {
     /// # Errors
     ///
     /// Rejects with an `ObjectExpected` error if `highlight`, `rescore`,
-    /// `groupBy` or `spellCorrection` is not an object (Issue #1971).
+    /// `groupBy`, `spellCorrection`, `sortBy`, `distance` or the `center` of
+    /// one of those two is not an object (Issue #1971).
     /// Rejects with an `InvalidArg` error if one of them has a key it does
     /// not take (Issue #1969), if `limit`, `offset` or an integer of those
     /// options is not an integer from 0 to 4294967295 (Issue #1612), if
     /// `trackTotalHits` is not `true`, `false`, `null` or such an integer,
     /// or, from the engine, if it is 0 (Issue #1472), and for a value of
     /// `spellCorrection` it cannot read or the engine refuses (Issue
-    /// #1960). A key of those options set to `null` is the same as one left
-    /// out.
+    /// #1960). Likewise for a `sortBy` or a `distance` with an `order` or a
+    /// `center` it cannot read, or that the engine cannot use: a `sortBy`
+    /// beside a vector query, or a field that is unknown, not stored or of
+    /// another kind (Issue #2143). A key of those options set to `null` is
+    /// the same as one left out.
     #[napi]
     #[allow(clippy::too_many_arguments)]
     pub async fn search(
@@ -445,6 +463,12 @@ impl JsIndex {
         #[napi(ts_arg_type = "number | boolean | null")] track_total_hits: Option<Json>,
         #[napi(ts_arg_type = "SpellCorrectionOptions | undefined | null")] spell_correction: Option<
             Json,
+        >,
+        #[napi(ts_arg_type = "JsSortByOptions | undefined | null")] sort_by: Option<
+            Checked<JsSortByOptions>,
+        >,
+        #[napi(ts_arg_type = "JsDistanceFromOptions | undefined | null")] distance: Option<
+            Checked<JsDistanceFromOptions>,
         >,
     ) -> Result<JsSearchResponse> {
         const CONTEXT: &str = "Index.search";
@@ -467,6 +491,14 @@ impl JsIndex {
         request.group_by = group_by
             .as_ref()
             .map(|g| js_group_by_options_to_core(g.get(CONTEXT)?, CONTEXT))
+            .transpose()?;
+        if let Some(sort_by) = sort_by {
+            request.lexical_options.sort_by =
+                js_sort_by_options_to_core(sort_by.get(CONTEXT)?, CONTEXT)?;
+        }
+        request.distance = distance
+            .as_ref()
+            .map(|d| js_distance_from_options_to_core(d.get(CONTEXT)?, CONTEXT))
             .transpose()?;
         let response = self.engine()?.search(request).await.map_err(laurus_err)?;
         Ok(to_js_search_response(response))
@@ -627,6 +659,10 @@ impl JsIndex {
     ///   read as `search`'s (Issue #1472).
     /// * `spell_correction` - Correct the spelling of each query, read as
     ///   `search`'s (Issue #1960).
+    /// * `sort_by` - Order each query's results, read as `search`'s and
+    ///   applied identically to every query in the batch (Issue #2143).
+    /// * `distance` - Return a distance with each result, read as `search`'s
+    ///   and applied identically to every query in the batch (Issue #2143).
     ///
     /// # Returns
     ///
@@ -639,13 +675,14 @@ impl JsIndex {
     ///
     /// # Errors
     ///
-    /// Rejects with an `ObjectExpected` error if `highlight` or `groupBy` is
-    /// not an object (Issue #1971), and with an `InvalidArg` error if one of
-    /// them has a key it does not take (Issue #1969), if `limit`, `offset`
-    /// or an integer of those options is not an integer from 0 to
-    /// 4294967295 (Issue #1612), or if `trackTotalHits` or
-    /// `spellCorrection` is not one of the values `search` takes (Issues
-    /// #1472, #1960), even for an empty `queries`.
+    /// Rejects with an `ObjectExpected` error if `highlight`, `groupBy`,
+    /// `sortBy` or `distance` is not an object (Issue #1971), and with an
+    /// `InvalidArg` error if one of them has a key it does not take (Issue
+    /// #1969), if `limit`, `offset` or an integer of those options is not an
+    /// integer from 0 to 4294967295 (Issue #1612), or if `trackTotalHits`,
+    /// `spellCorrection`, `sortBy` or `distance` is not one of the values
+    /// `search` takes (Issues #1472, #1960, #2143), even for an empty
+    /// `queries`.
     ///
     /// Rejects with a `StringExpected` error whose message starts with
     /// `queries[i]:` if an element is not a string, and with the error
@@ -670,6 +707,12 @@ impl JsIndex {
         #[napi(ts_arg_type = "SpellCorrectionOptions | undefined | null")] spell_correction: Option<
             Json,
         >,
+        #[napi(ts_arg_type = "JsSortByOptions | undefined | null")] sort_by: Option<
+            Checked<JsSortByOptions>,
+        >,
+        #[napi(ts_arg_type = "JsDistanceFromOptions | undefined | null")] distance: Option<
+            Checked<JsDistanceFromOptions>,
+        >,
     ) -> Result<Vec<JsSearchResponse>> {
         const CONTEXT: &str = "Index.searchBatch";
         let (limit, offset) = limit_and_offset(CONTEXT, limit, offset)?;
@@ -685,6 +728,15 @@ impl JsIndex {
             .as_ref()
             .map(|g| js_group_by_options_to_core(g.get(CONTEXT)?, CONTEXT))
             .transpose()?;
+        let sort_by = sort_by
+            .as_ref()
+            .map(|s| js_sort_by_options_to_core(s.get(CONTEXT)?, CONTEXT))
+            .transpose()?
+            .unwrap_or_default();
+        let distance = distance
+            .as_ref()
+            .map(|d| js_distance_from_options_to_core(d.get(CONTEXT)?, CONTEXT))
+            .transpose()?;
         let queries = dsl_queries(queries)?;
         if queries.is_empty() {
             return Ok(Vec::new());
@@ -698,6 +750,8 @@ impl JsIndex {
                 request.group_by = group_by.clone();
                 request.track_total_hits = track_total_hits;
                 request.spell_correction = spell_correction.clone();
+                request.lexical_options.sort_by = sort_by.clone();
+                request.distance = distance.clone();
                 request
             })
             .collect();

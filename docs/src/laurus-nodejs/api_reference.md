@@ -13,7 +13,7 @@ Such a value used to become another number without an error: `-1` became 4294967
 
 ## Object arguments
 
-A document, an options object (`highlight`, `rescore`, `groupBy`, `spellCorrection`, `SearchRequest`'s options, and the options of `suggest` and `suggestPhrase`), an `addAnalyzer` component and an `addEmbedder` config are read with their own enumerable keys only, at every depth: the keys `JSON.stringify` writes (Issue #2014). A key the object only inherits, from its prototype or a getter of its class, is neither read nor refused, as the HTTP gateway never receives it. The values are converted as before: a `Date`, for one, is not turned into a string as `JSON.stringify` turns it.
+A document, an options object (`highlight`, `rescore`, `groupBy`, `spellCorrection`, `sortBy`, `distance`, `SearchRequest`'s options, and the options of `suggest` and `suggestPhrase`), an `addAnalyzer` component and an `addEmbedder` config are read with their own enumerable keys only, at every depth: the keys `JSON.stringify` writes (Issue #2014). A key the object only inherits, from its prototype or a getter of its class, is neither read nor refused, as the HTTP gateway never receives it. The values are converted as before: a `Date`, for one, is not turned into a string as `JSON.stringify` turns it.
 
 ```javascript
 // The prototype's `extra` is not refused, and the prototype's `numSug` is not read.
@@ -63,12 +63,12 @@ class Index {
 | `deleteDocuments(id)` | Delete all versions for the given ID. |
 | `commit()` | Flush writes and make pending changes searchable. |
 | `flushWal()` | Force a durable WAL barrier. See [WAL sync policy / durability](#wal-sync-policy--durability). |
-| `search(query, limit?, offset?, highlight?, rescore?, groupBy?, trackTotalHits?, spellCorrection?)` | Search with a DSL string. `trackTotalHits` asks for the total hit count; see [Total hits](#total-hits). `spellCorrection` corrects the spelling of the query when the search finds few documents; see [Spell correction](#spell-correction). `rescore` reorders the top results by late interaction; see [Late-interaction rescore](#late-interaction-rescore). `groupBy` groups the results by a field's value; see [Result grouping](#result-grouping). |
+| `search(query, limit?, offset?, highlight?, rescore?, groupBy?, trackTotalHits?, spellCorrection?, sortBy?, distance?)` | Search with a DSL string. `trackTotalHits` asks for the total hit count; see [Total hits](#total-hits). `spellCorrection` corrects the spelling of the query when the search finds few documents; see [Spell correction](#spell-correction). `rescore` reorders the top results by late interaction; see [Late-interaction rescore](#late-interaction-rescore). `groupBy` groups the results by a field's value; see [Result grouping](#result-grouping). `sortBy` orders the results by a field's value or by distance, and `distance` returns each result's distance from a point; see [Sorting and distances](#sorting-and-distances). |
 | `searchTerm(field, term, limit?, offset?, highlight?)` | Search with an exact term match. |
 | `searchVector(field, vector, limit?, offset?)` | Search with a pre-computed vector, whose components must be finite (see [VectorQuery](#vectorquery)). |
 | `searchVectorText(field, text, limit?, offset?)` | Search with text (auto-embedded). |
 | `searchWithRequest(request)` | Search with a `SearchRequest`, whose `trackTotalHits` asks for the total hit count. |
-| `searchBatch(queries, limit?, offset?, highlight?, groupBy?, trackTotalHits?, spellCorrection?)` | Execute multiple DSL string queries in parallel. Returns `Promise<SearchResponse[]>`: `responses[i]` is the response of `queries[i]`, with its own `totalHits` and `spellCorrection`. Empty input returns `[]`. `highlight`, `groupBy`, `trackTotalHits` and `spellCorrection` apply identically to every query. For an element that is not a string, the promise rejects with code `StringExpected` and a message naming its position (`queries[1]: expected a DSL string, got a number`); for a query the engine rejects, with the error `search` gives that query, its message starting with the query's position (`queries[1]: ...`) (Issue #1627). |
+| `searchBatch(queries, limit?, offset?, highlight?, groupBy?, trackTotalHits?, spellCorrection?, sortBy?, distance?)` | Execute multiple DSL string queries in parallel. Returns `Promise<SearchResponse[]>`: `responses[i]` is the response of `queries[i]`, with its own `totalHits` and `spellCorrection`. Empty input returns `[]`. `highlight`, `groupBy`, `trackTotalHits`, `spellCorrection`, `sortBy` and `distance` apply identically to every query. For an element that is not a string, the promise rejects with code `StringExpected` and a message naming its position (`queries[1]: expected a DSL string, got a number`); for a query the engine rejects, with the error `search` gives that query, its message starting with the query's position (`queries[1]: ...`) (Issue #1627). |
 | `stats()` | Return index statistics (`documentCount`, `vectorFields`). |
 | `suggest(field, text, options?)` | Suggest spelling corrections for each word of a text from the terms of an indexed Text field (Issue #1945). See [Spelling suggestions](#spelling-suggestions). |
 | `suggestPhrase(field, text, options?)` | Suggest corrections of a whole text from a field of shingles, as Elasticsearch's phrase suggester does (Issue #2004). See [Phrase suggestions](#phrase-suggestions). |
@@ -980,6 +980,8 @@ interface SearchRequestOptions {
   groupBy?: GroupByOptions | null;
   trackTotalHits?: number | boolean | null; // see Total hits
   spellCorrection?: SpellCorrectionOptions | null; // see Spell correction
+  sortBy?: SortByOptions | null;         // see Sorting and distances
+  distance?: DistanceFromOptions | null; // see Sorting and distances
 }
 
 class SearchRequest {
@@ -990,16 +992,16 @@ class SearchRequest {
 Construct with primitive options first; attach polymorphic clauses with
 the per-type setters below. As with `BooleanQuery`, the binding exposes
 per-type setters because of `napi-derive`'s limitation on `Either<&T, ...>`
-arguments. `highlight`, `rescore`, `groupBy`, `trackTotalHits` and
-`spellCorrection` are plain data (not class-instance unions), so they live
-directly on `SearchRequestOptions` rather than behind a setter. The
-constructor checks `trackTotalHits` as it checks `limit`, and
-`spellCorrection` as `search` does (Issue #1960).
+arguments. `highlight`, `rescore`, `groupBy`, `trackTotalHits`,
+`spellCorrection`, `sortBy` and `distance` are plain data (not class-instance
+unions), so they live directly on `SearchRequestOptions` rather than behind a
+setter. The constructor checks `trackTotalHits` as it checks `limit`, and the
+last three as `search` does (Issues #1960 and #2143).
 
 The constructor throws with code `InvalidArg` for a key that the options,
-`highlight`, `rescore` or `groupBy` does not take, naming the key
-(Issue #1969), for example
-``SearchRequest: unknown field `limt`, expected one of `queryDsl`, `limit`, `offset`, `highlight`, `rescore`, `groupBy`, `trackTotalHits`, `spellCorrection` ``.
+`highlight`, `rescore`, `groupBy`, `sortBy` or `distance` does not take, naming
+the key (Issue #1969), for example
+``SearchRequest: unknown field `limt`, expected one of `queryDsl`, `limit`, `offset`, `highlight`, `rescore`, `groupBy`, `trackTotalHits`, `spellCorrection`, `sortBy`, `distance` ``.
 Before, such a key was dropped without an error.
 
 A key set to `undefined` or `null`, taken or not, is the same as one left
@@ -1210,6 +1212,100 @@ req.setLexicalTerm(new TermQuery("body", "lifetimes"));
 const grouped = (await index.searchWithRequest(req)).results;
 ```
 
+### Sorting and distances
+
+`search` and `searchBatch` (their trailing `sortBy` and `distance` arguments) and
+`SearchRequestOptions` take two optional objects (Issue #2143). `sortBy` orders
+the results by the value of a field, or by the distance of its points from a
+center, instead of by score. `distance` returns each result's distance from a
+center without ordering the results by it.
+
+```typescript
+// Exported from index.d.ts as JsSortByOptions.
+interface SortByOptions {
+  field: string;
+  order?: "asc" | "desc" | null;  // default "asc"
+  center?: DistanceCenter | null;
+}
+
+// Exported from index.d.ts as JsDistanceFromOptions.
+interface DistanceFromOptions {
+  field: string;
+  center: DistanceCenter;
+}
+
+// Exported from index.d.ts as JsDistanceCenter.
+interface DistanceCenter {
+  lat: number;  // For a Geo field, in degrees
+  lon: number;
+  // Or, for a Geo3d field, in meters from the center of the Earth:
+  // x: number; y: number; z: number;
+}
+```
+
+| Key | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `sortBy.field` | `string` | -- | Without a `center`, `_id` or a stored field that holds neither points nor vectors. With one, a stored Geo or Geo3d field. |
+| `sortBy.order` | `string` | `"asc"` | `"asc"` (the nearest first with a `center`) or `"desc"`. |
+| `sortBy.center` | `DistanceCenter` | -- | The point to sort by the distance from, as a document has it. |
+| `distance.field` | `string` | -- | A stored Geo or Geo3d field. |
+| `distance.center` | `DistanceCenter` | -- | The point to return the distance from. |
+
+With a `sortBy.center`, or with `distance`, each result has its `distance` in meters. A document with several points counts with the closest. One without a point has no distance, and a sort puts it last in both orders. With both, the results have the distance that `distance` asks for. See [Sorting by Distance](../concepts/search/lexical_search.md#sorting-by-distance) for how the distance is measured, and for when a [`GeoNearestQuery`](#geonearestquery) is the better choice.
+
+A search with a vector query is ordered by score and cannot be sorted, but takes a `distance`.
+
+Everything they cannot use rejects with code `InvalidArg`: a key an object
+does not take, another `order`, and a `center` that is not
+`{ lat, lon }` or `{ x, y, z }` (`Index.search: sortBy.center must be
+{ lat, lon } for a Geo field or { x, y, z } for a Geo3d field`). The engine
+checks the rest before the search runs, and its message contains `sort_by: ...`
+or `distance: ...`: a field that is unknown or not stored, that holds points
+when no `center` is given, or that holds something else than the `center` is
+for, a `center` out of range, and a `sortBy` beside a vector query.
+
+`searchTerm`, `searchVector` and `searchVectorText` take neither; build a
+`SearchRequest` instead.
+
+```javascript
+const schema = new Schema();
+schema.addTextField("category");
+schema.addIntegerField("opened");
+schema.addGeoField("location");
+const index = await Index.create(null, schema);
+await index.putDocument("ginza", { category: "cafe", opened: 2023, location: { lat: 35.6717, lon: 139.765 } });
+await index.putDocument("ueno", { category: "cafe", opened: 2019, location: { lat: 35.7141, lon: 139.7774 } });
+await index.putDocument("online", { category: "cafe", opened: 2021 });
+await index.putDocument("marunouchi", { category: "cafe", opened: 2015, location: { lat: 35.682, lon: 139.765 } });
+await index.commit();
+
+// The nearest to Tokyo Station first.
+const center = { lat: 35.6812, lon: 139.7671 };
+const nearest = { field: "location", center };
+let response = await index.search("category:cafe", 10, 0, null, null, null, null, null, nearest);
+for (const { id, distance } of response.results) console.log(id, distance);
+// marunouchi 209.49688969506573
+// ginza 1073.2472049841074
+// ueno 3774.7006110803723
+// online undefined
+
+// The newest first.
+const newest = { field: "opened", order: "desc" };
+response = await index.search("category:cafe", 10, 0, null, null, null, null, null, newest);
+console.log(response.results.map((r) => r.id));
+// [ 'ginza', 'online', 'ueno', 'marunouchi' ]
+
+// In the order of the scores, with the distances.
+response = await index.search("category:cafe", 2, 0, null, null, null, null, null, null, nearest);
+console.log(response.results.map((r) => [r.id, r.distance]));
+// [ [ 'ginza', 1073.2472049841074 ], [ 'ueno', 3774.7006110803723 ] ]
+
+// The same through a SearchRequest.
+const request = new SearchRequest({ queryDsl: "category:cafe", sortBy: nearest });
+console.log((await index.searchWithRequest(request)).results[0].id);
+// marunouchi
+```
+
 ### Total hits
 
 `search`'s `trackTotalHits`, `searchBatch`'s and `SearchRequestOptions.trackTotalHits` (Issue #1472) ask for the number of matching documents in the response's `totalHits`, as the HTTP gateway's `"track_total_hits"` does:
@@ -1291,12 +1387,15 @@ interface SearchResult {
   highlights: Record<string, string[]>; // Highlighted fragments per requested field
   groupKey?: any;    // With groupBy, the group's value
   innerHits: SearchResult[]; // With groupBy, the group's next best hits
+  distance?: number; // With distance, or a sortBy with a center, in meters
 }
 ```
 
 `highlights` maps each field named in `highlight.fields` to its highlighted fragments (best first); a field that did not highlight is absent from the object, and `highlights` is `{}` when `highlight` was not requested. See [Highlighting](#highlighting).
 
 With `groupBy`, `groupKey` is the value the result's group shares (a DateTime value as an RFC 3339 string; absent for a hit without a value) and `innerHits` holds the group's next best hits in ranking order, each with the same `groupKey` and no inner hits of its own. An ungrouped search leaves `groupKey` absent and `innerHits` empty. See [Result grouping](#result-grouping).
+
+With `distance`, or a `sortBy` with a `center`, `distance` is how far the closest point of the document is from the center, in meters, in the inner hits of a group too. It is absent for a document without a point, and when neither was given. See [Sorting and distances](#sorting-and-distances).
 
 ---
 

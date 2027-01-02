@@ -128,13 +128,15 @@ pub fn sort_by_from_json(json: &Value) -> Result<v1::SortSpec, String> {
     let field = field_from_json(obj).map_err(error)?;
     let order = match obj.get("order") {
         None | Some(Value::Null) => v1::SortOrder::Asc,
-        Some(Value::String(s)) if s.eq_ignore_ascii_case("asc") => v1::SortOrder::Asc,
-        Some(Value::String(s)) if s.eq_ignore_ascii_case("desc") => v1::SortOrder::Desc,
-        Some(other) => {
-            return Err(error(format!(
-                "order must be \"asc\" or \"desc\", got {other}"
-            )));
-        }
+        Some(name) => match name.as_str().and_then(|name| name.parse().ok()) {
+            Some(SortOrder::Asc) => v1::SortOrder::Asc,
+            Some(SortOrder::Desc) => v1::SortOrder::Desc,
+            None => {
+                return Err(error(format!(
+                    "order must be \"asc\" or \"desc\", got {name}"
+                )));
+            }
+        },
     };
     Ok(v1::SortSpec {
         field,

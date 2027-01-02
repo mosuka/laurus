@@ -916,6 +916,17 @@ The points are read from the field's DocValues, whole by the first such search.
 For a field with `doc_values: false`, each match's stored document is read
 instead, which takes longer.
 
+Besides the Rust API, the sort and the distance are available over
+[gRPC](../../laurus-server/grpc_api.md#sortspec) and the
+[HTTP gateway](../../laurus-server/http_gateway.md#search-sorted-by-distance), in the
+[MCP `search` and `search_batch` tools](../../laurus-mcp/tools.md#sort-by-example),
+in [`laurus search --sort-by`](../../laurus-cli/commands.md#search), and in the
+[Python](../../laurus-python/api_reference.md#sortby),
+[Node.js](../../laurus-nodejs/api_reference.md#sorting-and-distances),
+[Ruby](../../laurus-ruby/api_reference.md#sortby),
+[PHP](../../laurus-php/api_reference.md#sortby) and
+[WASM](../../laurus-wasm/api_reference.md#sorting-and-distances) bindings.
+
 ## Using the Query DSL
 
 Instead of building queries programmatically, you can use the text-based Query DSL:

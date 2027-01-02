@@ -6,6 +6,7 @@ use crate::convert::{data_value_to_py, document_to_dict, py_token_vectors};
 use crate::query::{
     extract_lexical_query, is_vector_query, py_to_lexical_search_query, py_to_vector_search_query,
 };
+use crate::sort::{PyDistanceFrom, PySortBy};
 use crate::spell_correction::{
     PySpellCorrectionResult, spell_correction_from_py, to_py_spell_correction_result,
 };
@@ -301,6 +302,10 @@ impl PyGroupBy {
 ///     inner_hits (list[SearchResult]): With `group_by=`, the group's next
 ///         best hits, in ranking order. Each carries the same `group_key`
 ///         and has no inner hits of its own. Empty for an ungrouped search.
+///     distance (float | None): With a `sort_by=` that has a `center`, or
+///         with `distance=`, the distance in meters of the document's closest
+///         point; `None` otherwise and for a document without a point (Issue
+///         #2143).
 #[pyclass(name = "SearchResult")]
 pub struct PySearchResult {
     #[pyo3(get)]
@@ -309,6 +314,8 @@ pub struct PySearchResult {
     pub score: f32,
     #[pyo3(get)]
     pub highlights: HashMap<String, Vec<String>>,
+    #[pyo3(get)]
+    pub distance: Option<f64>,
     document: Option<Py<PyAny>>,
     group_key: Option<Py<PyAny>>,
     inner_hits: Vec<Py<PySearchResult>>,
@@ -367,6 +374,7 @@ pub fn to_py_search_result(py: Python, r: SearchResult) -> PyResult<PySearchResu
         id: r.id,
         score: r.score,
         highlights: r.highlights,
+        distance: r.distance,
         document,
         group_key,
         inner_hits,
@@ -596,6 +604,10 @@ pub struct PySearchRequest {
     /// The spell correction of the query string, read from the
     /// `spell_correction=` dict passed to the constructor (Issue #1960).
     pub spell_correction: Option<SpellCorrection>,
+    /// What to order the results by, instead of by score (Issue #2143).
+    pub sort_by: Option<PySortBy>,
+    /// The distance to return with each result (Issue #2143).
+    pub distance: Option<PyDistanceFrom>,
 }
 
 #[pymethods]
@@ -614,7 +626,9 @@ impl PySearchRequest {
         rescore=None,
         group_by=None,
         track_total_hits=None,
-        spell_correction=None
+        spell_correction=None,
+        sort_by=None,
+        distance=None
     ))]
     ///
     /// # Errors
@@ -642,6 +656,8 @@ impl PySearchRequest {
         group_by: Option<PyGroupBy>,
         track_total_hits: Option<&Bound<'_, PyAny>>,
         spell_correction: Option<&Bound<'_, PyAny>>,
+        sort_by: Option<PySortBy>,
+        distance: Option<PyDistanceFrom>,
     ) -> PyResult<Self> {
         Ok(Self {
             query,
@@ -656,6 +672,8 @@ impl PySearchRequest {
             group_by,
             track_total_hits: track_total_hits_from_py(track_total_hits)?,
             spell_correction: spell_correction.map(spell_correction_from_py).transpose()?,
+            sort_by,
+            distance,
         })
     }
 
@@ -743,6 +761,10 @@ impl PySearchRequest {
             builder = builder.spell_correction(spell_correction.clone());
         }
 
+        // ── Sorting and distances (Issue #2143) ─────────────────────────────
+        // Likewise; the engine refuses a sort beside a vector query.
+        builder = sorted_and_measured(builder, self.sort_by.as_ref(), self.distance.as_ref());
+
         // ── `query` with `lexical_query` / `vector_query` (Issue #1372) ───
         // A DSL string is searched together with `vector_query` (the
         // engine adds the vectors to the DSL's vector part). Any other
@@ -826,6 +848,22 @@ impl PySearchRequest {
 // Helper: build a SearchRequest from `index.search()` arguments
 // ---------------------------------------------------------------------------
 
+/// Set what `builder` sorts by and the distance it returns, if any (Issue
+/// #2143).
+fn sorted_and_measured(
+    mut builder: SearchRequestBuilder,
+    sort_by: Option<&PySortBy>,
+    distance: Option<&PyDistanceFrom>,
+) -> SearchRequestBuilder {
+    if let Some(sort_by) = sort_by {
+        builder = builder.sort_by(sort_by.to_core());
+    }
+    if let Some(PyDistanceFrom { distance }) = distance {
+        builder = builder.distance(distance.field.clone(), distance.center);
+    }
+    builder
+}
+
 /// Build a [`laurus::SearchRequest`] from the arguments passed to
 /// `Index.search(query, limit, offset, highlight)`.
 ///
@@ -837,9 +875,10 @@ impl PySearchRequest {
 /// - A `PyRRF` / `PyWeightedSum` are not valid here
 ///
 /// When `query` is a `PySearchRequest`, `limit`/`offset`/`highlight`/
-/// `rescore`/`group_by`/`track_total_hits`/`spell_correction` are used
-/// as-is from the request without overriding — same precedent as
-/// `limit`/`offset` already had here before highlighting existed.
+/// `rescore`/`group_by`/`track_total_hits`/`spell_correction`/`sort_by`/
+/// `distance` are used as-is from the request without overriding — same
+/// precedent as `limit`/`offset` already had here before highlighting
+/// existed.
 #[allow(clippy::too_many_arguments)]
 pub fn build_request_from_py(
     py: Python,
@@ -851,6 +890,8 @@ pub fn build_request_from_py(
     group_by: Option<&PyGroupBy>,
     track_total_hits: TrackTotalHits,
     spell_correction: Option<&SpellCorrection>,
+    sort_by: Option<&PySortBy>,
+    distance: Option<&PyDistanceFrom>,
 ) -> PyResult<laurus::SearchRequest> {
     // Full SearchRequest object — use limit/offset as-is without overriding.
     if let Ok(req) = query.extract::<PyRef<PySearchRequest>>() {
@@ -877,6 +918,7 @@ pub fn build_request_from_py(
     if let Some(spell_correction) = spell_correction {
         builder = builder.spell_correction(spell_correction.clone());
     }
+    builder = sorted_and_measured(builder, sort_by, distance);
 
     // DSL string
     if let Ok(s) = query.extract::<String>() {

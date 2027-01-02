@@ -13,7 +13,7 @@ An argument used to become another number without an error: `-1` became 42949672
 
 ## Object arguments
 
-A document, an options object (`highlight`, `rescore`, `groupBy`, `fusion`, `spellCorrection`, and the options of `suggest` and `suggestPhrase`), an analyzer definition and an `addEmbedder` config are read with their own enumerable keys only, at every depth: the keys `Object.entries` lists, as the Node.js binding reads them (Issues #2014, #2016). A key the object only inherits, from its prototype or a getter of its class, is neither read nor refused, as the HTTP gateway never receives it. The values are read as before, so `NaN` still reaches its check and an iterable such as a `Set` is still taken where a list is:
+A document, an options object (`highlight`, `rescore`, `groupBy`, `fusion`, `spellCorrection`, `sortBy`, `distance`, and the options of `suggest` and `suggestPhrase`), an analyzer definition and an `addEmbedder` config are read with their own enumerable keys only, at every depth: the keys `Object.entries` lists, as the Node.js binding reads them (Issues #2014, #2016). A key the object only inherits, from its prototype or a getter of its class, is neither read nor refused, as the HTTP gateway never receives it. The values are read as before, so `NaN` still reaches its check and an iterable such as a `Set` is still taken where a list is:
 
 ```javascript
 // The prototype's `extra` is not refused, and the prototype's `numSug` is not read.
@@ -157,7 +157,7 @@ durable persistence.
 
 - **Returns:** `Promise<void>`
 
-#### `search(query, limit?, offset?, highlight?, rescore?, groupBy?, fusion?, trackTotalHits?, spellCorrection?)`
+#### `search(query, limit?, offset?, highlight?, rescore?, groupBy?, fusion?, trackTotalHits?, spellCorrection?, sortBy?, distance?)`
 
 Search using a DSL string query.
 
@@ -171,6 +171,8 @@ Search using a DSL string query.
   - `fusion` (`FusionOptions`, optional) -- Choose how a hybrid query merges its lexical and vector results: RRF or WeightedSum (Issue #1554). See [Hybrid fusion](#hybrid-fusion) below.
   - `trackTotalHits` (number or boolean, optional) -- Ask for the total hit count in the response's `totalHits` (Issue #1472). See [Total hits](#total-hits) below.
   - `spellCorrection` (object, optional) -- Correct the spelling of the query when the search finds few documents, in the response's `spellCorrection` (Issue #1960). See [Spell correction](#spell-correction) below.
+  - `sortBy` (`SortByOptions`, optional) -- Order the results by a field's value, or by the distance from a point (Issue #2143). See [Sorting and distances](#sorting-and-distances) below.
+  - `distance` (`DistanceFromOptions`, optional) -- Return each result's distance from a point (Issue #2143). See [Sorting and distances](#sorting-and-distances) below.
 - **Returns:** `Promise<SearchResponse>`
 
 #### `searchTerm(field, term, limit?, offset?, highlight?)`
@@ -223,7 +225,7 @@ const { results } = await index.search("body:rust", 10, 0, {
 // results[0].highlights => { body: ["<em>Rust</em> is a systems programming language"] }
 ```
 
-#### `searchVector(field, vector, limit?, offset?, rescore?, groupBy?)`
+#### `searchVector(field, vector, limit?, offset?, rescore?, groupBy?, distance?)`
 
 Search by vector similarity.
 
@@ -233,9 +235,10 @@ Search by vector similarity.
   - `limit`, `offset` (number, optional)
   - `rescore` (`RescoreOptions`, optional) -- Same as `search`'s `rescore` argument.
   - `groupBy` (`GroupByOptions`, optional) -- Same as `search`'s `groupBy` argument.
+  - `distance` (`DistanceFromOptions`, optional) -- Same as `search`'s `distance` argument.
 - **Returns:** `Promise<SearchResponse>`, without `totalHits`
 
-#### `searchVectorText(field, text, limit?, offset?, rescore?, groupBy?)`
+#### `searchVectorText(field, text, limit?, offset?, rescore?, groupBy?, distance?)`
 
 Search by text (embedded by the registered embedder).
 
@@ -245,6 +248,7 @@ Search by text (embedded by the registered embedder).
   - `limit`, `offset` (number, optional)
   - `rescore` (`RescoreOptions`, optional) -- Same as `search`'s `rescore` argument.
   - `groupBy` (`GroupByOptions`, optional) -- Same as `search`'s `groupBy` argument.
+  - `distance` (`DistanceFromOptions`, optional) -- Same as `search`'s `distance` argument.
 - **Returns:** `Promise<SearchResponse>`, without `totalHits`
 
 #### Late-interaction rescore
@@ -319,6 +323,78 @@ const { results } = await index.search("body:lifetimes", 10, 0, undefined, undef
 });
 results.map((r) => [r.groupKey, r.innerHits.map((hit) => hit.document.body)]);
 // => [["faq", []], ["manual", ["Elided lifetimes follow three rules."]]]
+```
+
+#### Sorting and distances
+
+`search` takes two optional trailing arguments (Issue #2143). `sortBy` orders the results by the value of a field, or by the distance of its points from a center, instead of by score. `distance` returns each result's distance from a center without ordering the results by it; `searchVector` and `searchVectorText` take it too. The other search methods take neither.
+
+```typescript
+interface SortByOptions {
+  field: string;
+  order?: "asc" | "desc";  // default "asc"
+  center?: DistanceCenter;
+}
+
+interface DistanceFromOptions {
+  field: string;
+  center: DistanceCenter;
+}
+
+interface DistanceCenter {
+  lat: number;  // For a Geo field, in degrees
+  lon: number;
+  // Or, for a Geo3d field, in meters from the center of the Earth:
+  // x: number; y: number; z: number;
+}
+```
+
+| Key | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `sortBy.field` | `string` | -- | Without a `center`, `_id` or a stored field that holds neither points nor vectors. With one, a stored Geo or Geo3d field. |
+| `sortBy.order` | `string` | `"asc"` | `"asc"` (the nearest first with a `center`) or `"desc"`. |
+| `sortBy.center` | `DistanceCenter` | -- | The point to sort by the distance from, as a document has it. |
+| `distance.field` | `string` | -- | A stored Geo or Geo3d field. |
+| `distance.center` | `DistanceCenter` | -- | The point to return the distance from. |
+
+With a `sortBy.center`, or with `distance`, each result has its `distance` in meters. A document with several points counts with the closest. One without a point has no distance, and a sort puts it last in both orders. With both, the results have the distance that `distance` asks for. See [Sorting by Distance](../concepts/search/lexical_search.md#sorting-by-distance) for how the distance is measured, and for when [`searchGeoNearest`](#searchgeonearestfield-lat-lon-k-limit-offset-maxradiusm) is the better choice.
+
+A search with a vector query is ordered by score and cannot be sorted, but takes a `distance`.
+
+An object without `field` (or, for `distance`, without `center`), or with a value of the wrong type, throws `Invalid sortBy options: ...` or `Invalid distance options: ...`. A key an object does not take, another `order`, and a `center` that is not `{ lat, lon }` or `{ x, y, z }` throw an error naming them, such as `Index.search: sortBy.center must be { lat, lon } for a Geo field or { x, y, z } for a Geo3d field`. The engine checks the rest before the search runs, and throws an error containing `sort_by: ...` or `distance: ...` for a field that is unknown or not stored, that holds points when no `center` is given, or that holds something else than the `center` is for, for a `center` out of range, and for a `sortBy` beside a vector query.
+
+```javascript
+const schema = new Schema();
+schema.addTextField("category");
+schema.addIntegerField("opened");
+schema.addGeoField("location");
+const index = await Index.create(schema);
+await index.putDocument("ginza", { category: "cafe", opened: 2023, location: { lat: 35.6717, lon: 139.765 } });
+await index.putDocument("ueno", { category: "cafe", opened: 2019, location: { lat: 35.7141, lon: 139.7774 } });
+await index.putDocument("online", { category: "cafe", opened: 2021 });
+await index.putDocument("marunouchi", { category: "cafe", opened: 2015, location: { lat: 35.682, lon: 139.765 } });
+await index.commit();
+
+// The nearest to Tokyo Station first.
+const center = { lat: 35.6812, lon: 139.7671 };
+const nearest = { field: "location", center };
+let response = await index.search("category:cafe", 10, 0, null, null, null, null, null, null, nearest);
+for (const { id, distance } of response.results) console.log(id, distance);
+// marunouchi 209.49688969506568
+// ginza 1073.2472049841074
+// ueno 3774.7006110803723
+// online null
+
+// The newest first.
+const newest = { field: "opened", order: "desc" };
+response = await index.search("category:cafe", 10, 0, null, null, null, null, null, null, newest);
+console.log(response.results.map((r) => r.id));
+// [ 'ginza', 'online', 'ueno', 'marunouchi' ]
+
+// In the order of the scores, with the distances.
+response = await index.search("category:cafe", 2, 0, null, null, null, null, null, null, null, nearest);
+console.log(response.results.map((r) => [r.id, r.distance]));
+// [ [ 'ginza', 1073.2472049841074 ], [ 'ueno', 3774.7006110803723 ] ]
 ```
 
 #### Hybrid fusion
@@ -1398,12 +1474,15 @@ interface SearchResult {
   highlights: Record<string, string[]>;
   groupKey: string | number | boolean | null;
   innerHits: SearchResult[];
+  distance: number | null;
 }
 ```
 
 `highlights` maps each field named in the request's `highlight.fields` to its highlighted fragments (best first); a field that did not highlight is absent from the object, and `highlights` is `{}` when `highlight` was not requested. See [Highlighting](#highlighting).
 
 With `groupBy`, `groupKey` is the value the result's group shares (a DateTime value as an RFC 3339 string; `null` for a hit without a value) and `innerHits` holds the group's next best hits in ranking order, each with the same `groupKey` and no inner hits of its own. An ungrouped search returns `groupKey: null` and an empty `innerHits`. See [Result grouping](#result-grouping).
+
+With `distance`, or a `sortBy` with a `center`, `distance` is how far the closest point of the document is from the center, in meters, in the inner hits of a group too. It is `null` for a document without a point, and when neither was given. See [Sorting and distances](#sorting-and-distances).
 
 ## Analysis
 

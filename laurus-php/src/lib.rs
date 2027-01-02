@@ -33,6 +33,7 @@ pub mod phrase_suggest;
 pub mod query;
 pub mod schema;
 pub mod search;
+pub mod sort;
 pub mod spell_correction;
 pub mod suggest;
 
@@ -62,6 +63,9 @@ pub fn get_module(module: ModuleBuilder) -> ModuleBuilder {
         .class::<search::PhpLateInteractionRescore>()
         // Grouping (Issue #1297)
         .class::<search::PhpGroupBy>()
+        // Sorting and distances (Issue #2143)
+        .class::<sort::PhpSortBy>()
+        .class::<sort::PhpDistanceFrom>()
         // Query types
         .class::<query::PhpTermQuery>()
         .class::<query::PhpPhraseQuery>()

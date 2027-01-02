@@ -40,8 +40,8 @@ class Index:
 | `delete_documents(id)` | 指定 ID の全バージョンを削除します。 |
 | `commit()` | バッファリングされた書き込みをフラッシュし、すべての保留中の変更を検索可能にします。 |
 | `flush_wal()` | WAL の永続性バリアを強制します。[WAL 同期ポリシー / 永続性](#wal-同期ポリシー--永続性)を参照してください。 |
-| `search(query, *, limit=10, offset=0, highlight=None, rescore=None, group_by=None, track_total_hits=None, spell_correction=None) -> SearchResponse` | 検索クエリを実行し、結果のページを `results` に持つ [`SearchResponse`](#searchresponse) を返します。`track_total_hits` で総ヒット数を求められます（Issue #1472、[総ヒット数](#総ヒット数)を参照）。`rescore` には、MultiVector フィールドに対する late interaction で上位の結果を並べ替える [`LateInteractionRescore`](#lateinteractionrescore) を渡します（Issue #1351）。`group_by` には、結果をフィールドの値でグループ化する [`GroupBy`](#groupby) を渡します（Issue #1297）。このとき `limit` と `offset` はグループの数を数えます。`spell_correction` は、検索で見つかる文書が少ないときに、クエリ文字列のスペルを修正します（Issue #1960、[スペル修正](#スペル修正)を参照）。`query` が `SearchRequest` の場合はリクエスト自身の `rescore`、`group_by`、`track_total_hits`、`spell_correction` を使い、これらのキーワードは無視されます。 |
-| `search_batch(queries, *, limit=10, offset=0, highlight=None, group_by=None, track_total_hits=None, spell_correction=None) -> list[SearchResponse]` | 独立した複数の検索を 1 回の呼び出しで実行します。各クエリは内部の tokio ランタイム上で並列に dispatch されます。`responses[i]` は `queries[i]` の [`SearchResponse`](#searchresponse) で、自分の `total_hits` と `spell_correction` を持ちます。入力が空のリストの場合は `[]` を返します。`highlight`、`group_by`、`track_total_hits`、`spell_correction` はバッチ内のすべてのクエリに同一に適用されます。ただし `SearchRequest` の要素には、その要素自身の値を使います。`rescore` キーワードはありません。再採点が必要なクエリには、`rescore=` を指定した `SearchRequest` を渡してください。変換できないクエリやエンジンが断ったクエリは、`search` がそのクエリに送出するのと同じ例外を送出し、メッセージの先頭にクエリの位置が付きます: `queries[1]: ...`（Issue #1627）。 |
+| `search(query, *, limit=10, offset=0, highlight=None, rescore=None, group_by=None, track_total_hits=None, spell_correction=None, sort_by=None, distance=None) -> SearchResponse` | 検索クエリを実行し、結果のページを `results` に持つ [`SearchResponse`](#searchresponse) を返します。`track_total_hits` で総ヒット数を求められます（Issue #1472、[総ヒット数](#総ヒット数)を参照）。`rescore` には、MultiVector フィールドに対する late interaction で上位の結果を並べ替える [`LateInteractionRescore`](#lateinteractionrescore) を渡します（Issue #1351）。`group_by` には、結果をフィールドの値でグループ化する [`GroupBy`](#groupby) を渡します（Issue #1297）。このとき `limit` と `offset` はグループの数を数えます。`spell_correction` は、検索で見つかる文書が少ないときに、クエリ文字列のスペルを修正します（Issue #1960、[スペル修正](#スペル修正)を参照）。`sort_by` には結果をフィールドの値か距離の順に並べる [`SortBy`](#sortby) を、`distance` には各結果のある点からの距離を返す [`DistanceFrom`](#distancefrom) を渡します（Issue #2143）。`query` が `SearchRequest` の場合はリクエスト自身の `rescore`、`group_by`、`track_total_hits`、`spell_correction`、`sort_by`、`distance` を使い、これらのキーワードは無視されます。 |
+| `search_batch(queries, *, limit=10, offset=0, highlight=None, group_by=None, track_total_hits=None, spell_correction=None, sort_by=None, distance=None) -> list[SearchResponse]` | 独立した複数の検索を 1 回の呼び出しで実行します。各クエリは内部の tokio ランタイム上で並列に dispatch されます。`responses[i]` は `queries[i]` の [`SearchResponse`](#searchresponse) で、自分の `total_hits` と `spell_correction` を持ちます。入力が空のリストの場合は `[]` を返します。`highlight`、`group_by`、`track_total_hits`、`spell_correction`、`sort_by`、`distance` はバッチ内のすべてのクエリに同一に適用されます。ただし `SearchRequest` の要素には、その要素自身の値を使います。`rescore` キーワードはありません。再採点が必要なクエリには、`rescore=` を指定した `SearchRequest` を渡してください。変換できないクエリやエンジンが断ったクエリは、`search` がそのクエリに送出するのと同じ例外を送出し、メッセージの先頭にクエリの位置が付きます: `queries[1]: ...`（Issue #1627）。 |
 | `stats() -> dict` | インデックス統計（`document_count`、`vector_fields`）を返します。 |
 | `suggest(field, text, *, num_sug=None, suggest_mode=None, ...) -> dict` | 文字列の各語のスペル修正の候補を、索引済みの Text フィールドのタームから提案します（Issue #1945）。[スペル修正の候補](#スペル修正の候補)を参照してください。 |
 | `suggest_phrase(field, text, *, size=None, smoothing=None, ...) -> dict` | Elasticsearch の phrase suggester と同じく、文字列全体の修正候補を shingle のフィールドから提案します（Issue #2004）。[句の修正候補](#句の修正候補)を参照してください。 |
@@ -958,6 +958,8 @@ class SearchRequest:
         group_by: GroupBy | None = None,
         track_total_hits: int | bool | None = None,
         spell_correction: dict | None = None,
+        sort_by: SortBy | None = None,
+        distance: DistanceFrom | None = None,
     ) -> None: ...
 ```
 
@@ -975,6 +977,8 @@ class SearchRequest:
 | `group_by` | このリクエストの結果をグループ化する [`GroupBy`](#groupby)（Issue #1297）。`SearchRequest` を渡すと `Index.search` と `Index.search_batch` の `group_by` キーワードは無視され、こちらが使われます。 |
 | `track_total_hits` | レスポンスの `total_hits` のために数える一致の数（Issue #1472）。`Index.search` と同じように読みます（[総ヒット数](#総ヒット数)を参照）。`SearchRequest` を渡すと `Index.search` と `Index.search_batch` の `track_total_hits` キーワードは無視され、こちらが使われます。ほかの型の値は、リクエストを作るときに `TypeError` か `ValueError` になります。 |
 | `spell_correction` | DSL 文字列の `query` のスペルを修正します（Issue #1960）。`Index.search` と同じように読みます（[スペル修正](#スペル修正)を参照）。`SearchRequest` を渡すと `Index.search` と `Index.search_batch` の `spell_correction` キーワードは無視され、こちらが使われます。読めない辞書は、リクエストを作るときに例外を送出します。 |
+| `sort_by` | このリクエストの結果を並べる [`SortBy`](#sortby)（Issue #2143）。`SearchRequest` を渡すと `Index.search` と `Index.search_batch` の `sort_by` キーワードは無視され、こちらが使われます。 |
+| `distance` | 各結果のある点からの距離を返す [`DistanceFrom`](#distancefrom)（Issue #2143）。`SearchRequest` を渡すと `Index.search` と `Index.search_batch` の `distance` キーワードは無視され、こちらが使われます。 |
 
 ---
 
@@ -1081,6 +1085,96 @@ for result in index.search("body:lifetimes", group_by=laurus.GroupBy("_id", grou
 
 ---
 
+## SortBy
+
+検索結果を、スコアの代わりに、フィールドの値か、フィールドの点と基準点との距離の順に並べます（Issue #2143）。`Index.search`、`Index.search_batch`、`SearchRequest` に `sort_by=` で渡します。
+
+```python
+class SortBy:
+    def __init__(self, field: str, *, order: str = "asc", center: dict | None = None) -> None: ...
+
+    @property
+    def field(self) -> str: ...
+    @property
+    def order(self) -> str: ...
+    @property
+    def center(self) -> dict | None: ...
+```
+
+| パラメータ | 型 | デフォルト | 説明 |
+| :--- | :--- | :--- | :--- |
+| `field` | `str` | -- | `center` を渡さない場合は、`_id` か、点でもベクトルでもない stored のフィールド。渡す場合は、stored の `Geo` か `Geo3d` のフィールド。 |
+| `order` | `str` | `"asc"` | `"asc"`（`center` を渡した場合は近い順）か `"desc"`。大文字と小文字は区別しません。キーワード専用。 |
+| `center` | `dict \| None` | `None` | 距離を測る基準点。文書に書く形と同じで、`Geo` フィールドには `{"lat": ..., "lon": ...}`、`Geo3d` フィールドには `{"x": ..., "y": ..., "z": ...}`。キーワード専用。 |
+
+`center` を渡すと、各 `SearchResult` は `distance` に距離をメートルで持ちます。複数の点を持つ文書は、最も近い点で測ります。点の無い文書は、昇順でも降順でも最後になり、距離を持ちません。ベクトルのクエリを含む検索は、スコアの順に並ぶので、並べ替えられません。距離の測り方と、[`GeoNearestQuery`](#geonearestquery) のほうが向く場合は、[距離によるソート](../concepts/search/lexical_search.md#距離によるソート)を参照してください。
+
+**エラー**:
+
+- 作るときに、`order` がほかの値の場合と、`center` のキーが足りない、範囲の外、または座標が数でない場合は `ValueError`、`center` が辞書でない場合は `TypeError` を送出します。
+- `sort_by` が `SortBy` でない場合、`Index.search`、`Index.search_batch`、`SearchRequest` は `TypeError` を送出します。
+- `Index.search` と `Index.search_batch` は、検索を始める前に次の場合を検査し、`ValueError`（`Invalid argument: sort_by: ...`）を送出します。`field` が存在しないか stored でない、点のフィールドなのに `center` が無い、`center` の種類と合わない、検索がベクトルのクエリを含む。
+
+```python
+import laurus
+
+schema = laurus.Schema()
+schema.add_text_field("category")
+schema.add_integer_field("opened")
+schema.add_geo_field("location")
+
+index = laurus.Index(schema=schema)
+index.put_document("ginza", {"category": "cafe", "opened": 2023, "location": {"lat": 35.6717, "lon": 139.765}})
+index.put_document("ueno", {"category": "cafe", "opened": 2019, "location": {"lat": 35.7141, "lon": 139.7774}})
+index.put_document("online", {"category": "cafe", "opened": 2021})
+index.put_document("marunouchi", {"category": "cafe", "opened": 2015, "location": {"lat": 35.682, "lon": 139.765}})
+index.commit()
+
+# 東京駅に近い順。
+tokyo_station = {"lat": 35.6812, "lon": 139.7671}
+nearest = laurus.SortBy("location", center=tokyo_station)
+for result in index.search("category:cafe", sort_by=nearest).results:
+    print(result.id, result.distance)
+# marunouchi 209.49688969506573
+# ginza 1073.2472049841074
+# ueno 3774.7006110803723
+# online None
+
+# 新しい順。
+newest = laurus.SortBy("opened", order="desc")
+print([result.id for result in index.search("category:cafe", sort_by=newest).results])
+# ['ginza', 'online', 'ueno', 'marunouchi']
+```
+
+---
+
+## DistanceFrom
+
+検索結果のそれぞれについて、フィールドの点と基準点との距離を、メートルで `SearchResult.distance` に返します（Issue #2143）。結果の順は変えません。ベクトルのクエリを含む検索を含め、どの検索でも使えます。`Index.search`、`Index.search_batch`、`SearchRequest` に `distance=` で渡します。
+
+```python
+class DistanceFrom:
+    def __init__(self, field: str, center: dict) -> None: ...
+
+    @property
+    def field(self) -> str: ...
+    @property
+    def center(self) -> dict: ...
+```
+
+`field` は stored の `Geo` か `Geo3d` のフィールドです。`center` は [`SortBy`](#sortby) と同じ形の点で、エラーも同じです。`center` を渡した `SortBy` は、`DistanceFrom` が無くても距離を返します。両方を渡すと、結果は `DistanceFrom` で求めた距離を持ちます。
+
+```python
+# SortBy の例のインデックス。結果はスコアの順のまま。
+from_station = laurus.DistanceFrom("location", tokyo_station)
+for result in index.search("category:cafe", limit=2, distance=from_station).results:
+    print(result.id, result.distance)
+# ginza 1073.2472049841074
+# ueno 3774.7006110803723
+```
+
+---
+
 ## SearchResponse
 
 `Index.search()` が返すクラスです。`Index.search_batch()` は、クエリごとにこれを返します（Issue #1472）。
@@ -1131,6 +1225,7 @@ class SearchResult:
     highlights: dict[str, list[str]]  # 要求したフィールドごとのハイライト済みフラグメント
     group_key: str | int | float | bool | None  # group_by を指定した場合、グループの値
     inner_hits: list[SearchResult]  # group_by を指定した場合、グループの残りの hit
+    distance: float | None  # distance か、center のある sort_by を指定した場合、距離（メートル）
 ```
 
 `highlights` は `highlight` で指定した各フィールドをハイライト済みフラグメント（最も良いものが先頭）にマッピングします。ハイライトされなかったフィールドは辞書に現れず、`highlight` を要求しなかった場合 `highlights` は `{}` になります。詳細は[ハイライト](#ハイライト)を参照してください。
@@ -1138,6 +1233,8 @@ class SearchResult:
 `rescore` を指定した場合、再採点した結果の `score` は MaxSim の値になり、再採点の window の外の結果は 1 段目のスコアのままです。詳細は [LateInteractionRescore](#lateinteractionrescore) を参照してください。
 
 `group_by` を指定した場合、`group_key` は結果のグループが共有する値です（日時の値は RFC 3339 の文字列、値を持たない hit では `None`）。`inner_hits` にはグループの残りの hit が順位順に入り、それぞれ同じ `group_key` を持ち、自身の inner hits は持ちません。グループ化しない検索では、`group_key` は `None`、`inner_hits` は空です。詳細は [GroupBy](#groupby) を参照してください。
+
+`distance` か、`center` のある `sort_by` を指定した場合、`distance` は文書の最も近い点と基準点との距離（メートル）です。グループの inner hits も持ちます。点の無い文書と、どちらも指定しなかった検索では `None` です。詳細は [DistanceFrom](#distancefrom) と [SortBy](#sortby) を参照してください。
 
 ---
 

@@ -25,6 +25,7 @@ mod phrase_suggest;
 mod query;
 mod schema;
 mod search;
+mod sort;
 mod spell_correction;
 mod suggest;
 mod wal;

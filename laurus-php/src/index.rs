@@ -28,6 +28,7 @@ use crate::search::{
     PhpSearchResponse, build_request_from_php, parse_group_by_option, parse_highlight_option,
     parse_rescore_option, parse_track_total_hits_option, to_php_search_response,
 };
+use crate::sort::{parse_distance_option, parse_sort_by_option};
 use crate::spell_correction::parse_spell_correction;
 use crate::suggest::{SuggestOptions, suggest_request, suggest_response_to_zval};
 
@@ -701,6 +702,12 @@ impl PhpIndex {
     ///   that read as it does, for a Japanese word typed with the wrong
     ///   kanji for its reading, on a field that records readings. The
     ///   query must be a DSL string.
+    /// * `sortBy` - `SortBy` ordering the results by the value of a field, or
+    ///   by the distance of its points from a center, instead of by score
+    ///   (Issue #2143). It cannot be combined with a vector query.
+    /// * `distance` - `DistanceFrom` returning with each result the distance
+    ///   in meters of a field's points from a center, whatever the results
+    ///   are ordered by (Issue #2143).
     ///
     /// When `$query` is a `SearchRequest`, the other arguments are ignored
     /// in favor of the request's own values, though they are still checked.
@@ -722,7 +729,11 @@ impl PhpIndex {
     /// `spellCorrection` is not an array, `\ValueError` for a key it does
     /// not take, and, naming the key, `\TypeError` or `\ValueError` for a
     /// value it cannot read or the engine refuses; `\ValueError` from the
-    /// engine for a query that is not a DSL string.
+    /// engine for a query that is not a DSL string. Throws `\TypeError` if
+    /// `sortBy` is not a `SortBy` or `distance` not a `DistanceFrom`, and
+    /// `\ValueError` from the engine for one it cannot use: a `sortBy` beside
+    /// a vector query, or a field that is unknown, not stored or of another
+    /// kind.
     #[php(defaults(limit = 10, offset = 0))]
     #[allow(clippy::too_many_arguments)]
     pub fn search(
@@ -735,6 +746,8 @@ impl PhpIndex {
         groupBy: Option<&Zval>,
         trackTotalHits: Option<&Zval>,
         spellCorrection: Option<&Zval>,
+        sortBy: Option<&Zval>,
+        distance: Option<&Zval>,
     ) -> PhpResult<PhpSearchResponse> {
         let limit = unsigned_param("Index::search", "limit", limit)?;
         let offset = unsigned_param("Index::search", "offset", offset)?;
@@ -743,6 +756,8 @@ impl PhpIndex {
         let group_by = parse_group_by_option(groupBy)?;
         let track_total_hits = parse_track_total_hits_option("Index::search", trackTotalHits)?;
         let spell_correction = parse_spell_correction("Index::search", spellCorrection)?;
+        let sort_by = parse_sort_by_option(sortBy)?;
+        let distance = parse_distance_option(distance)?;
         let request = build_request_from_php(
             query,
             limit,
@@ -752,6 +767,8 @@ impl PhpIndex {
             group_by.as_ref(),
             track_total_hits,
             spell_correction.as_ref(),
+            sort_by.as_ref(),
+            distance.as_ref(),
         )?;
 
         let engine = self.engine()?;
@@ -788,6 +805,10 @@ impl PhpIndex {
     ///   uses its own.
     /// * `spellCorrection` - Correct the spelling of each query string, read
     ///   as `search`'s (Issue #1960). A `SearchRequest` element uses its own.
+    /// * `sortBy` - `SortBy` applied identically to every query in the batch
+    ///   (Issue #2143). A `SearchRequest` element uses its own.
+    /// * `distance` - `DistanceFrom` applied identically to every query in the
+    ///   batch (Issue #2143). A `SearchRequest` element uses its own.
     ///
     /// # Returns
     ///
@@ -801,7 +822,8 @@ impl PhpIndex {
     /// Throws `\ValueError` if `limit`, `offset` or `trackTotalHits` is
     /// negative (Issue #1609), and `\TypeError` if `trackTotalHits` is not
     /// `null`, a bool or an int (Issue #1472), even when `queries` is empty;
-    /// likewise what `search` throws for `spellCorrection`.
+    /// likewise what `search` throws for `spellCorrection`, `sortBy` and
+    /// `distance`.
     ///
     /// Throws the exception `search` throws for a query that cannot be
     /// converted or that the engine rejects, its message starting with
@@ -821,6 +843,8 @@ impl PhpIndex {
         groupBy: Option<&Zval>,
         trackTotalHits: Option<&Zval>,
         spellCorrection: Option<&Zval>,
+        sortBy: Option<&Zval>,
+        distance: Option<&Zval>,
     ) -> PhpResult<Vec<PhpSearchResponse>> {
         let limit = unsigned_param("Index::searchBatch", "limit", limit)?;
         let offset = unsigned_param("Index::searchBatch", "offset", offset)?;
@@ -828,6 +852,8 @@ impl PhpIndex {
         let group_by = parse_group_by_option(groupBy)?;
         let track_total_hits = parse_track_total_hits_option("Index::searchBatch", trackTotalHits)?;
         let spell_correction = parse_spell_correction("Index::searchBatch", spellCorrection)?;
+        let sort_by = parse_sort_by_option(sortBy)?;
+        let distance = parse_distance_option(distance)?;
         let arr = queries.array().ok_or_else(|| {
             PhpException::from(
                 "search_batch: expected an array of queries (DSL string, Query object, or SearchRequest)".to_string(),
@@ -852,6 +878,8 @@ impl PhpIndex {
                 group_by.as_ref(),
                 track_total_hits,
                 spell_correction.as_ref(),
+                sort_by.as_ref(),
+                distance.as_ref(),
             )
             .map_err(|e| with_context(e, &format!("queries[{index}]")))?;
             requests.push(request);

@@ -36,8 +36,8 @@ Laurus::Index.new(path: nil, schema: nil, wal_sync_policy: nil, commit_policy: n
 | `delete_documents(id)` | Delete all versions for the given ID. |
 | `commit` | Flush buffered writes and make all pending changes searchable. |
 | `flush_wal` | Force a durable WAL barrier on demand. Synchronously fsyncs any unsynced WAL records and returns `nil`. Useful when running under a group-commit policy (see below). |
-| `search(query, limit: 10, offset: 0, highlight: nil, rescore: nil, group_by: nil, track_total_hits: nil, spell_correction: nil) -> SearchResponse` | Execute a search query and return a [`SearchResponse`](#searchresponse) with the page of results in `results`. `track_total_hits:` asks for the total hit count (Issue #1472); see [Total hits](#total-hits). `spell_correction:` corrects the spelling of the query string when the search finds few documents (Issue #1960); see [Spell correction](#spell-correction). `rescore:` takes a `LateInteractionRescore` that reorders the top results (Issue #1351); any other value raises `TypeError`. See [LateInteractionRescore](#lateinteractionrescore). `group_by:` takes a `GroupBy` that groups the results by a field's value (Issue #1297); `limit:` and `offset:` then count groups. Any other value raises `TypeError`. See [GroupBy](#groupby). |
-| `search_batch(queries, limit: 10, offset: 0, highlight: nil, group_by: nil, track_total_hits: nil, spell_correction: nil) -> Array<SearchResponse>` | Execute multiple independent searches in one call. Each query is dispatched in parallel on the underlying tokio runtime. `responses[i]` is the [`SearchResponse`](#searchresponse) of `queries[i]`, with its own `total_hits` and `spell_correction`. Empty input returns `[]`. `highlight:`, `group_by:`, `track_total_hits:` and `spell_correction:` apply identically to every query in the batch, except that a `SearchRequest` element uses its own. There is no `rescore:` keyword; a `SearchRequest` element is rescored by its own `rescore:`. A query that cannot be converted or that the engine rejects raises the exception `search` raises for it, with the query's position in front of the message: `queries[1]: ...` (Issue #1627). |
+| `search(query, limit: 10, offset: 0, highlight: nil, rescore: nil, group_by: nil, track_total_hits: nil, spell_correction: nil, sort_by: nil, distance: nil) -> SearchResponse` | Execute a search query and return a [`SearchResponse`](#searchresponse) with the page of results in `results`. `track_total_hits:` asks for the total hit count (Issue #1472); see [Total hits](#total-hits). `spell_correction:` corrects the spelling of the query string when the search finds few documents (Issue #1960); see [Spell correction](#spell-correction). `rescore:` takes a `LateInteractionRescore` that reorders the top results (Issue #1351); any other value raises `TypeError`. See [LateInteractionRescore](#lateinteractionrescore). `group_by:` takes a `GroupBy` that groups the results by a field's value (Issue #1297); `limit:` and `offset:` then count groups. Any other value raises `TypeError`. See [GroupBy](#groupby). `sort_by:` takes a [`SortBy`](#sortby) that orders the results by a field's value or by distance, and `distance:` a [`DistanceFrom`](#distancefrom) that returns each result's distance from a point (Issue #2143); any other value raises `TypeError`. |
+| `search_batch(queries, limit: 10, offset: 0, highlight: nil, group_by: nil, track_total_hits: nil, spell_correction: nil, sort_by: nil, distance: nil) -> Array<SearchResponse>` | Execute multiple independent searches in one call. Each query is dispatched in parallel on the underlying tokio runtime. `responses[i]` is the [`SearchResponse`](#searchresponse) of `queries[i]`, with its own `total_hits` and `spell_correction`. Empty input returns `[]`. `highlight:`, `group_by:`, `track_total_hits:`, `spell_correction:`, `sort_by:` and `distance:` apply identically to every query in the batch, except that a `SearchRequest` element uses its own. There is no `rescore:` keyword; a `SearchRequest` element is rescored by its own `rescore:`. A query that cannot be converted or that the engine rejects raises the exception `search` raises for it, with the query's position in front of the message: `queries[1]: ...` (Issue #1627). |
 | `stats -> Hash` | Return index statistics (`"document_count"`, `"vector_fields"`). |
 | `suggest(field, text, num_sug: nil, suggest_mode: nil, ...) -> Hash` | Suggest spelling corrections for each word of a text from the terms of an indexed Text field (Issue #1945). See [Spelling suggestions](#spelling-suggestions). |
 | `suggest_phrase(field, text, size: nil, smoothing: nil, ...) -> Hash` | Suggest corrections of a whole text from a field of shingles, as Elasticsearch's phrase suggester does (Issue #2004). See [Phrase suggestions](#phrase-suggestions). |
@@ -51,7 +51,7 @@ The `query` parameter accepts any of the following:
 - A **vector query object** (`VectorQuery`, `VectorTextQuery`)
 - A **`SearchRequest`** for full control
 
-When `query` is a `SearchRequest`, its own `limit:`, `offset:`, `highlight:`, `rescore:`, `group_by:`, `track_total_hits:` and `spell_correction:` are used and the keyword arguments of `search` are ignored.
+When `query` is a `SearchRequest`, its own `limit:`, `offset:`, `highlight:`, `rescore:`, `group_by:`, `track_total_hits:`, `spell_correction:`, `sort_by:` and `distance:` are used and the keyword arguments of `search` are ignored.
 
 The same value kinds are accepted as the elements of `search_batch`'s `queries` Array — DSL strings, query objects, and `SearchRequest` instances may be mixed within a single batch.
 
@@ -856,6 +856,8 @@ Laurus::SearchRequest.new(
   group_by: nil,
   track_total_hits: nil,
   spell_correction: nil,
+  sort_by: nil,
+  distance: nil,
 )
 ```
 
@@ -873,6 +875,8 @@ Laurus::SearchRequest.new(
 | `group_by:` | A `GroupBy` that groups the results of the request (Issue #1297); any other value raises `TypeError`. See [GroupBy](#groupby). |
 | `track_total_hits:` | How many matches to count for the response's `total_hits` (Issue #1472), read as `Index#search`'s; see [Total hits](#total-hits). Another value raises `TypeError` or `ArgumentError` when the request is constructed. |
 | `spell_correction:` | Corrects the spelling of `query:`, a DSL string, read as `Index#search`'s (Issue #1960); see [Spell correction](#spell-correction). A Hash it cannot read raises when the request is constructed. |
+| `sort_by:` | A `SortBy` that orders the results of the request (Issue #2143); any other value raises `TypeError`. See [SortBy](#sortby). |
+| `distance:` | A `DistanceFrom` that returns each result's distance from a point (Issue #2143); any other value raises `TypeError`. See [DistanceFrom](#distancefrom). |
 
 ---
 
@@ -959,6 +963,77 @@ results.map { |r| [r.group_key, r.inner_hits.map { |hit| hit.document["body"] }]
 
 ---
 
+## SortBy
+
+Orders the search results by the value of a field, or by the distance of its points from a center, instead of by score (Issue #2143). Pass it as `sort_by:` to `Index#search`, `Index#search_batch` or `SearchRequest.new`.
+
+```ruby
+Laurus::SortBy.new(field, order: "asc", center: nil)
+```
+
+| Parameter | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `field` | `String` | -- | Without a `center:`, `_id` or a stored field that holds neither points nor vectors. With one, a stored Geo or Geo3d field. |
+| `order:` | `String` | `"asc"` | `"asc"` (the nearest first with a `center:`) or `"desc"`, in any case. |
+| `center:` | `Hash` | `nil` | The point to sort by the distance from, as a document has it, with String keys: `"lat"` and `"lon"` for a Geo field, `"x"`, `"y"` and `"z"` for a Geo3d one. |
+
+| Method | Description |
+| :--- | :--- |
+| `field -> String` | Return the field to sort by. |
+| `order -> String` | Return `"asc"` or `"desc"`. |
+| `center -> Hash\|nil` | Return the point the distances are from. |
+| `inspect -> String` | Return a summary such as `SortBy(field='year', order='asc', center=nil)`. |
+
+With a `center:`, each `SearchResult` has its `distance` in meters. A document with several points counts with the closest, and one without a point comes last in both orders, without a distance. A search with a vector query is ordered by score and cannot be sorted. See [Sorting by Distance](../concepts/search/lexical_search.md#sorting-by-distance) for how the distance is measured, and for when a [`GeoNearestQuery`](#geonearestquery) is the better choice.
+
+**Errors**: the constructor raises `ArgumentError` for another `order:` and for a `center:` that lacks a key or is out of range, and `TypeError` for a `center:` that is not a Hash or has a coordinate that is not a number. The field is checked by the engine when searching, before any search runs, which raises `ArgumentError` with a message containing `sort_by: ...` when it is unknown or not stored, holds points but no `center:` is given, or holds something else than the `center:` is for, and when the search has a vector query.
+
+```ruby
+schema = Laurus::Schema.new
+schema.add_text_field("category")
+schema.add_integer_field("opened")
+schema.add_geo_field("location")
+
+index = Laurus::Index.new(schema: schema)
+index.put_document("ginza", { "category" => "cafe", "opened" => 2023, "location" => { "lat" => 35.6717, "lon" => 139.765 } })
+index.put_document("ueno", { "category" => "cafe", "opened" => 2019, "location" => { "lat" => 35.7141, "lon" => 139.7774 } })
+index.put_document("online", { "category" => "cafe", "opened" => 2021 })
+index.put_document("marunouchi", { "category" => "cafe", "opened" => 2015, "location" => { "lat" => 35.682, "lon" => 139.765 } })
+index.commit
+
+# The nearest to Tokyo Station first.
+tokyo_station = { "lat" => 35.6812, "lon" => 139.7671 }
+nearest = Laurus::SortBy.new("location", center: tokyo_station)
+index.search("category:cafe", sort_by: nearest).results.map { |r| [r.id, r.distance] }
+# => [["marunouchi", 209.49688969506573], ["ginza", 1073.2472049841074], ["ueno", 3774.7006110803723], ["online", nil]]
+
+# The newest first.
+newest = Laurus::SortBy.new("opened", order: "desc")
+index.search("category:cafe", sort_by: newest).results.map(&:id)
+# => ["ginza", "online", "ueno", "marunouchi"]
+```
+
+---
+
+## DistanceFrom
+
+Returns with each search result the distance of a field's points from a center, in meters, as `SearchResult#distance` (Issue #2143). It does not order the results, and works with any search, one with a vector query included. Pass it as `distance:` to `Index#search`, `Index#search_batch` or `SearchRequest.new`.
+
+```ruby
+Laurus::DistanceFrom.new(field, center)
+```
+
+`field` is a stored Geo or Geo3d field, and `center` a point as [`SortBy`](#sortby) takes it, with the same errors. `field`, `center` and `inspect` return them as `SortBy`'s do. A `SortBy` with a `center:` returns its distances without a `DistanceFrom`; with both, the results have the distance that `DistanceFrom` asks for.
+
+```ruby
+# The index of the SortBy example: its results stay in the order of their scores.
+from_station = Laurus::DistanceFrom.new("location", tokyo_station)
+index.search("category:cafe", limit: 2, distance: from_station).results.map { |r| [r.id, r.distance] }
+# => [["ginza", 1073.2472049841074], ["ueno", 3774.7006110803723]]
+```
+
+---
+
 ## SearchResponse
 
 Returned by `Index#search`, and for each query by `Index#search_batch` (Issue #1472).
@@ -1005,11 +1080,14 @@ result.document   # => Hash|nil -- Retrieved field values, or nil if deleted
 result.highlights # => Hash     -- Highlighted fragments per requested field
 result.group_key  # => Object   -- With group_by:, the group's value
 result.inner_hits # => Array    -- With group_by:, the group's next best hits
+result.distance   # => Float|nil -- With distance:, or a sort_by: with a center, in meters
 ```
 
 `highlights` maps each field named in `highlight:` to its highlighted fragments (best first); a field that did not highlight is absent from the Hash, and `highlights` is `{}` when `highlight:` was not requested. See [Highlighting](#highlighting).
 
 With `group_by:`, `group_key` is the value the result's group shares (a String, Integer, Float, `true`/`false`, or a datetime as an RFC 3339 String; `nil` for a hit without a value) and `inner_hits` is an Array of the group's next best `SearchResult`s in ranking order, each with the same `group_key` and no inner hits of its own. An ungrouped search returns `nil` and `[]`. See [GroupBy](#groupby).
+
+With `distance:`, or a `sort_by:` with a `center:`, `distance` is how far the closest point of the document is from the center, in meters, in the inner hits of a group too. It is `nil` for a document without a point, and when neither was given. See [DistanceFrom](#distancefrom) and [SortBy](#sortby).
 
 ---
 

@@ -36,8 +36,8 @@ Laurus::Index.new(path: nil, schema: nil, wal_sync_policy: nil, commit_policy: n
 | `delete_documents(id)` | 指定 ID の全バージョンを削除します。 |
 | `commit` | バッファリングされた書き込みをフラッシュし、すべての保留中の変更を検索可能にします。 |
 | `flush_wal` | WAL の耐久バリアをオンデマンドで強制します。未同期の WAL レコードを同期的に fsync し、`nil` を返します。group-commit ポリシー下で実行する場合に有用です（下記参照）。 |
-| `search(query, limit: 10, offset: 0, highlight: nil, rescore: nil, group_by: nil, track_total_hits: nil, spell_correction: nil) -> SearchResponse` | 検索クエリを実行し、結果のページを `results` に持つ [`SearchResponse`](#searchresponse) を返します。`track_total_hits:` で総ヒット数を求められます（Issue #1472、[総ヒット数](#総ヒット数)を参照）。`spell_correction:` は、検索で見つかる文書が少ないときに、クエリ文字列のスペルを修正します（Issue #1960、[スペル修正](#スペル修正)を参照）。`rescore:` には上位の結果を並べ替える `LateInteractionRescore` を渡します（Issue #1351）。それ以外の値は `TypeError` になります。[LateInteractionRescore](#lateinteractionrescore) を参照。`group_by:` には結果をフィールドの値でグループ化する `GroupBy` を渡します（Issue #1297）。このとき `limit:` と `offset:` はグループの数を数えます。それ以外の値は `TypeError` になります。[GroupBy](#groupby) を参照。 |
-| `search_batch(queries, limit: 10, offset: 0, highlight: nil, group_by: nil, track_total_hits: nil, spell_correction: nil) -> Array<SearchResponse>` | 独立した複数の検索を 1 回の呼び出しで実行します。各クエリは内部の tokio ランタイム上で並列に dispatch されます。`responses[i]` は `queries[i]` の [`SearchResponse`](#searchresponse) で、自分の `total_hits` と `spell_correction` を持ちます。入力が空の配列の場合は `[]` を返します。`highlight:`、`group_by:`、`track_total_hits:`、`spell_correction:` はバッチ内のすべてのクエリに同一に適用されます。ただし要素の `SearchRequest` には、その要素自身の値を使います。`rescore:` キーワードはありません。要素の `SearchRequest` は、その `rescore:` で再採点されます。変換できないクエリやエンジンが断ったクエリは、`search` がそのクエリで発生させるのと同じ例外が発生し、メッセージの先頭にクエリの位置が付きます: `queries[1]: ...`（Issue #1627）。 |
+| `search(query, limit: 10, offset: 0, highlight: nil, rescore: nil, group_by: nil, track_total_hits: nil, spell_correction: nil, sort_by: nil, distance: nil) -> SearchResponse` | 検索クエリを実行し、結果のページを `results` に持つ [`SearchResponse`](#searchresponse) を返します。`track_total_hits:` で総ヒット数を求められます（Issue #1472、[総ヒット数](#総ヒット数)を参照）。`spell_correction:` は、検索で見つかる文書が少ないときに、クエリ文字列のスペルを修正します（Issue #1960、[スペル修正](#スペル修正)を参照）。`rescore:` には上位の結果を並べ替える `LateInteractionRescore` を渡します（Issue #1351）。それ以外の値は `TypeError` になります。[LateInteractionRescore](#lateinteractionrescore) を参照。`group_by:` には結果をフィールドの値でグループ化する `GroupBy` を渡します（Issue #1297）。このとき `limit:` と `offset:` はグループの数を数えます。それ以外の値は `TypeError` になります。[GroupBy](#groupby) を参照。`sort_by:` には結果をフィールドの値か距離の順に並べる [`SortBy`](#sortby) を、`distance:` には各結果のある点からの距離を返す [`DistanceFrom`](#distancefrom) を渡します（Issue #2143）。それ以外の値は `TypeError` になります。 |
+| `search_batch(queries, limit: 10, offset: 0, highlight: nil, group_by: nil, track_total_hits: nil, spell_correction: nil, sort_by: nil, distance: nil) -> Array<SearchResponse>` | 独立した複数の検索を 1 回の呼び出しで実行します。各クエリは内部の tokio ランタイム上で並列に dispatch されます。`responses[i]` は `queries[i]` の [`SearchResponse`](#searchresponse) で、自分の `total_hits` と `spell_correction` を持ちます。入力が空の配列の場合は `[]` を返します。`highlight:`、`group_by:`、`track_total_hits:`、`spell_correction:`、`sort_by:`、`distance:` はバッチ内のすべてのクエリに同一に適用されます。ただし要素の `SearchRequest` には、その要素自身の値を使います。`rescore:` キーワードはありません。要素の `SearchRequest` は、その `rescore:` で再採点されます。変換できないクエリやエンジンが断ったクエリは、`search` がそのクエリで発生させるのと同じ例外が発生し、メッセージの先頭にクエリの位置が付きます: `queries[1]: ...`（Issue #1627）。 |
 | `stats -> Hash` | インデックス統計（`"document_count"`、`"vector_fields"`）を返します。 |
 | `suggest(field, text, num_sug: nil, suggest_mode: nil, ...) -> Hash` | 文字列の各語のスペル修正の候補を、索引済みの Text フィールドのタームから提案します（Issue #1945）。[スペル修正の候補](#スペル修正の候補)を参照してください。 |
 | `suggest_phrase(field, text, size: nil, smoothing: nil, ...) -> Hash` | Elasticsearch の phrase suggester と同じく、文字列全体の修正候補を shingle のフィールドから提案します（Issue #2004）。[句の修正候補](#句の修正候補)を参照してください。 |
@@ -51,7 +51,7 @@ Laurus::Index.new(path: nil, schema: nil, wal_sync_policy: nil, commit_policy: n
 - **Vector クエリオブジェクト**（`VectorQuery`、`VectorTextQuery`）
 - **`SearchRequest`**（完全な制御が必要な場合）
 
-`query` が `SearchRequest` の場合は、その `limit:`、`offset:`、`highlight:`、`rescore:`、`group_by:`、`track_total_hits:`、`spell_correction:` が使われ、`search` のキーワード引数は無視されます。
+`query` が `SearchRequest` の場合は、その `limit:`、`offset:`、`highlight:`、`rescore:`、`group_by:`、`track_total_hits:`、`spell_correction:`、`sort_by:`、`distance:` が使われ、`search` のキーワード引数は無視されます。
 
 `search_batch` の `queries` 配列の各要素も同じ種類の値を受け付けます。DSL 文字列・クエリオブジェクト・`SearchRequest` を 1 つのバッチ内で混在させることもできます。
 
@@ -845,6 +845,8 @@ Laurus::SearchRequest.new(
   group_by: nil,
   track_total_hits: nil,
   spell_correction: nil,
+  sort_by: nil,
+  distance: nil,
 )
 ```
 
@@ -862,6 +864,8 @@ Laurus::SearchRequest.new(
 | `group_by:` | リクエストの結果をグループ化する `GroupBy`（Issue #1297）。それ以外の値は `TypeError` になります。[GroupBy](#groupby) を参照。 |
 | `track_total_hits:` | レスポンスの `total_hits` のために数える一致の数（Issue #1472）。`Index#search` と同じように読みます（[総ヒット数](#総ヒット数)を参照）。ほかの値は、リクエストを作るときに `TypeError` か `ArgumentError` になります。 |
 | `spell_correction:` | DSL 文字列の `query:` のスペルを修正します（Issue #1960）。`Index#search` と同じように読みます（[スペル修正](#スペル修正)を参照）。読めない Hash は、リクエストを作るときに例外を発生させます。 |
+| `sort_by:` | リクエストの結果を並べる `SortBy`（Issue #2143）。それ以外の値は `TypeError` になります。[SortBy](#sortby) を参照。 |
+| `distance:` | 各結果のある点からの距離を返す `DistanceFrom`（Issue #2143）。それ以外の値は `TypeError` になります。[DistanceFrom](#distancefrom) を参照。 |
 
 ---
 
@@ -948,6 +952,77 @@ results.map { |r| [r.group_key, r.inner_hits.map { |hit| hit.document["body"] }]
 
 ---
 
+## SortBy
+
+検索結果を、スコアの代わりに、フィールドの値か、フィールドの点と基準点との距離の順に並べます（Issue #2143）。`Index#search`、`Index#search_batch`、`SearchRequest.new` に `sort_by:` で渡します。
+
+```ruby
+Laurus::SortBy.new(field, order: "asc", center: nil)
+```
+
+| パラメータ | 型 | デフォルト | 説明 |
+| :--- | :--- | :--- | :--- |
+| `field` | `String` | -- | `center:` を渡さない場合は、`_id` か、点でもベクトルでもない stored のフィールド。渡す場合は、stored の Geo か Geo3d のフィールド。 |
+| `order:` | `String` | `"asc"` | `"asc"`（`center:` を渡した場合は近い順）か `"desc"`。大文字と小文字は区別しません。 |
+| `center:` | `Hash` | `nil` | 距離を測る基準点。文書に書く形と同じ String のキーで、Geo フィールドには `"lat"` と `"lon"`、Geo3d フィールドには `"x"`、`"y"`、`"z"`。 |
+
+| メソッド | 説明 |
+| :--- | :--- |
+| `field -> String` | 並べるフィールドを返します。 |
+| `order -> String` | `"asc"` か `"desc"` を返します。 |
+| `center -> Hash\|nil` | 距離を測る基準点を返します。 |
+| `inspect -> String` | `SortBy(field='year', order='asc', center=nil)` のような要約を返します。 |
+
+`center:` を渡すと、各 `SearchResult` は `distance` に距離をメートルで持ちます。複数の点を持つ文書は、最も近い点で測ります。点の無い文書は、昇順でも降順でも最後になり、距離を持ちません。ベクトルのクエリを含む検索は、スコアの順に並ぶので、並べ替えられません。距離の測り方と、[`GeoNearestQuery`](#geonearestquery) のほうが向く場合は、[距離によるソート](../concepts/search/lexical_search.md#距離によるソート)を参照してください。
+
+**エラー**: コンストラクタは、`order:` がほかの値の場合と、`center:` のキーが足りないか範囲の外の場合に `ArgumentError` を、`center:` が Hash でないか座標が数でない場合に `TypeError` を発生させます。フィールドは検索時に、検索を始める前にエンジンが検査します。存在しないか stored でない、点のフィールドなのに `center:` が無い、`center:` の種類と合わない、検索がベクトルのクエリを含む場合は、`sort_by: ...` を含むメッセージの `ArgumentError` になります。
+
+```ruby
+schema = Laurus::Schema.new
+schema.add_text_field("category")
+schema.add_integer_field("opened")
+schema.add_geo_field("location")
+
+index = Laurus::Index.new(schema: schema)
+index.put_document("ginza", { "category" => "cafe", "opened" => 2023, "location" => { "lat" => 35.6717, "lon" => 139.765 } })
+index.put_document("ueno", { "category" => "cafe", "opened" => 2019, "location" => { "lat" => 35.7141, "lon" => 139.7774 } })
+index.put_document("online", { "category" => "cafe", "opened" => 2021 })
+index.put_document("marunouchi", { "category" => "cafe", "opened" => 2015, "location" => { "lat" => 35.682, "lon" => 139.765 } })
+index.commit
+
+# 東京駅に近い順。
+tokyo_station = { "lat" => 35.6812, "lon" => 139.7671 }
+nearest = Laurus::SortBy.new("location", center: tokyo_station)
+index.search("category:cafe", sort_by: nearest).results.map { |r| [r.id, r.distance] }
+# => [["marunouchi", 209.49688969506573], ["ginza", 1073.2472049841074], ["ueno", 3774.7006110803723], ["online", nil]]
+
+# 新しい順。
+newest = Laurus::SortBy.new("opened", order: "desc")
+index.search("category:cafe", sort_by: newest).results.map(&:id)
+# => ["ginza", "online", "ueno", "marunouchi"]
+```
+
+---
+
+## DistanceFrom
+
+検索結果のそれぞれについて、フィールドの点と基準点との距離を、メートルで `SearchResult#distance` に返します（Issue #2143）。結果の順は変えません。ベクトルのクエリを含む検索を含め、どの検索でも使えます。`Index#search`、`Index#search_batch`、`SearchRequest.new` に `distance:` で渡します。
+
+```ruby
+Laurus::DistanceFrom.new(field, center)
+```
+
+`field` は stored の Geo か Geo3d のフィールドです。`center` は [`SortBy`](#sortby) と同じ形の点で、エラーも同じです。`field`、`center`、`inspect` は、`SortBy` と同じようにそれらを返します。`center:` を渡した `SortBy` は、`DistanceFrom` が無くても距離を返します。両方を渡すと、結果は `DistanceFrom` で求めた距離を持ちます。
+
+```ruby
+# SortBy の例のインデックス。結果はスコアの順のまま。
+from_station = Laurus::DistanceFrom.new("location", tokyo_station)
+index.search("category:cafe", limit: 2, distance: from_station).results.map { |r| [r.id, r.distance] }
+# => [["ginza", 1073.2472049841074], ["ueno", 3774.7006110803723]]
+```
+
+---
+
 ## SearchResponse
 
 `Index#search` が返すクラスです。`Index#search_batch` は、クエリごとにこれを返します（Issue #1472）。
@@ -994,11 +1069,14 @@ result.document   # => Hash|nil -- 取得されたフィールド値。削除済
 result.highlights # => Hash     -- 要求したフィールドごとのハイライト済みフラグメント
 result.group_key  # => Object   -- group_by: を指定した場合、グループの値
 result.inner_hits # => Array    -- group_by: を指定した場合、グループの残りの hit
+result.distance   # => Float|nil -- distance: か、center のある sort_by: を指定した場合、距離（メートル）
 ```
 
 `highlights` は `highlight:` で指定した各フィールドをハイライト済みフラグメント（最も良いものが先頭）にマッピングします。ハイライトされなかったフィールドは Hash に現れず、`highlight:` を要求しなかった場合 `highlights` は `{}` になります。詳細は[ハイライト](#ハイライト)を参照してください。
 
 `group_by:` を指定した場合、`group_key` は結果のグループが共有する値です（String、Integer、Float、`true`/`false`、または日時を表す RFC 3339 の String。値を持たない hit では `nil`）。`inner_hits` はグループの残りの `SearchResult` を順位順に並べた Array で、それぞれ同じ `group_key` を持ち、自身の inner hits は持ちません。グループ化しない検索では、`nil` と `[]` を返します。詳細は [GroupBy](#groupby) を参照してください。
+
+`distance:` か、`center:` のある `sort_by:` を指定した場合、`distance` は文書の最も近い点と基準点との距離（メートル）です。グループの inner hits も持ちます。点の無い文書と、どちらも指定しなかった検索では `nil` です。詳細は [DistanceFrom](#distancefrom) と [SortBy](#sortby) を参照してください。
 
 ---
 
