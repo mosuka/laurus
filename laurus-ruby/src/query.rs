@@ -794,7 +794,6 @@ pub struct RbGeo3dNearestQuery {
     pub y: f64,
     pub z: f64,
     pub k: u32,
-    pub initial_radius_m: Option<f64>,
     pub max_radius_m: Option<f64>,
 }
 
@@ -806,29 +805,24 @@ impl RbGeo3dNearestQuery {
     /// * `args` - Positional and keyword arguments:
     ///   - `field` (String): Geo3d field name.
     ///   - `x`, `y`, `z` (Float): Centre coordinates in ECEF meters.
-    ///   - `k` (Integer): Number of nearest neighbours to return.
-    ///   - `initial_radius_m:` (Float, optional): Starting radius for the
-    ///     expanding-radius search (default 1000 m).
-    ///   - `max_radius_m:` (Float, optional): Hard cap on the search radius
-    ///     (default 1e10 m).
+    ///   - `k` (Integer): Number of nearest neighbours to return: the
+    ///     nearest of the documents that match the clauses beside the query.
+    ///   - `max_radius_m:` (Float, optional): The largest distance of a
+    ///     match (default 1e10 m).
     fn k_nearest(args: &[Value]) -> Result<Self, Error> {
         let args = scan_args::<(String, f64, f64, f64, u32), (), (), (), RHash, ()>(args)?;
         let (field, x, y, z, k) = args.required;
         // `Option<Option<f64>>`: an explicit `nil` keeps the default, as
         // leaving the keyword out does (Issue #1616).
-        let kwargs = get_kwargs::<_, (), (Option<Option<f64>>, Option<Option<f64>>), ()>(
-            args.keywords,
-            &[],
-            &["initial_radius_m", "max_radius_m"],
-        )?;
-        let (initial_radius_m, max_radius_m) = kwargs.optional;
+        let kwargs =
+            get_kwargs::<_, (), (Option<Option<f64>>,), ()>(args.keywords, &[], &["max_radius_m"])?;
+        let (max_radius_m,) = kwargs.optional;
         Ok(Self {
             field,
             x,
             y,
             z,
             k,
-            initial_radius_m: initial_radius_m.flatten(),
             max_radius_m: max_radius_m.flatten(),
         })
     }
@@ -849,9 +843,6 @@ impl RbGeo3dNearestQuery {
             GeoEcefPoint::new(self.x, self.y, self.z),
             self.k as usize,
         );
-        if let Some(r) = self.initial_radius_m {
-            q = q.with_initial_radius(r);
-        }
         if let Some(r) = self.max_radius_m {
             q = q.with_max_radius(r);
         }

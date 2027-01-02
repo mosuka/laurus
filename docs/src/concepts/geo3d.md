@@ -114,10 +114,13 @@ so external code can reference the exact values laurus uses.
 
 ## Query Types
 
-Five query types target `Geo3d` fields. All five are
-[`IntersectVisitor`](bkd_tree.md#query-the-intersectvisitor-protocol) implementations
-on top of the shared 3D BKD-Tree, and need the field's BKD-Tree: a
-`Geo3d` field that is stored but not indexed matches none of them.
+Five query types target `Geo3d` fields. All five read the shared 3D
+BKD-Tree, `Geo3dNearestQuery` its leaves
+[in the order of their distance](bkd_tree.md#nearest-documents) and the
+others through an
+[`IntersectVisitor`](bkd_tree.md#query-the-intersectvisitor-protocol), and
+need the field's BKD-Tree: a `Geo3d` field that is stored but not indexed
+matches none of them.
 
 In a Boolean query whose lead, a more selective required clause, has few
 documents against the points a walk would match, the sphere, box, polyline
@@ -125,7 +128,9 @@ and polygon queries check the lead's documents from the field's DocValues
 instead of walking the tree, in the segments with a tree, with the same
 matches and scores (Issue #1951); see
 [Lexical Search](search/lexical_search.md#geodistancequery--geoboundingboxquery).
-`Geo3dNearestQuery` always walks the tree.
+`Geo3dNearestQuery` reads the tree from the nearest cells outwards, or the
+DocValues of the documents that match the clauses beside it when they are
+few.
 
 ### Sphere (radius) — `Geo3dDistanceQuery`
 
@@ -146,7 +151,7 @@ returns `CellRelation::Inside` from `compare`: the `Inside` path reports doc
 ids without their coordinates, and the query needs every point's real
 distance for its score and its distance-ascending order. A cell that lies
 wholly within the sphere is therefore visited as `Crosses` and its points
-decoded, as the k-NN visitor below does. (Before #1594 such cells were
+decoded. (Before #1594 such cells were
 reported `Inside`, and every point under them got distance `0` and score
 `1.0` regardless of where it actually was.)
 
@@ -177,12 +182,12 @@ silently-empty results.
 
 ### k-Nearest Neighbours — `Geo3dNearestQuery`
 
-Find the `k` nearest documents to a query point. The query starts from a
-small probe sphere (default 1 km) and **doubles the radius** until either:
-
-1. it has collected at least `k` distinct candidates,
-2. doubling makes no progress,
-3. the radius reaches `max_radius_m` (default `1.0e10` m, i.e. 10⁷ km).
+Find the `k` nearest documents to a query point. Beside other clauses of a
+Boolean query, they are the `k` nearest of the documents that match them
+(Issue #2142): `+kind:drone +position:geo3d_nearest(..., 10)` finds 10
+drones when there are 10, not the drones among the 10 nearest objects.
+[GeoNearestQuery](search/lexical_search.md#geonearestquery), the same query
+for `Geo` fields, lists which clauses count and how the documents are found.
 
 ```rust
 use laurus::lexical::query::geo3d::Geo3dNearestQuery;
@@ -190,22 +195,18 @@ use laurus::GeoEcefPoint;
 
 let centre = GeoEcefPoint::new(-3_955_182.0, 3_350_553.0, 3_700_276.0);
 let query = Geo3dNearestQuery::new("position", centre, 10) // 10 nearest
-    .with_initial_radius(500.0)         // start at 500 m
-    .with_max_radius(1_000_000.0);      // cap at 1 000 km
+    .with_max_radius(1_000_000.0);      // none farther than 1 000 km
 ```
 
-A smaller-than-`k` result simply means the index does not contain `k`
-points within `max_radius_m`. Score is normalised so that the closest hit
-gets `1.0` and the farthest hit in the returned set gets `0.0`.
+Fewer than `k` hits mean that fewer documents match the other clauses and
+have a point within `max_radius_m` (default `1.0e10` m, i.e. 10⁷ km). A
+document `d` metres away scores `1 / (1 + d / 1000)`: `1.0` at the centre,
+`0.5` at 1 km, `0.1` at 9 km, whatever `k` and the other documents are.
 
 The `k` nearest are those of the whole index, however many segments it
 has: a search holding this query, alone or as a clause, picks them among
 the points of every segment. Such a search therefore runs over the whole
 index, not segment by segment in parallel.
-
-The k-NN visitor never returns `CellRelation::Inside` from `compare` —
-only `Outside` or `Crosses` — so every candidate is delivered to `visit`
-with its exact coordinates, ensuring k-NN ordering uses the true distance.
 
 ### Polyline — `Geo3dPolylineQuery`
 
@@ -318,7 +319,7 @@ position:geo3d_polygon((-3947453, 3431469, 3637867, -4006739, 3362054, 3637867, 
 | :--- | :--- |
 | `geo3d_distance(x, y, z, distance_m)` | centre `(x, y, z)` and maximum distance in metres |
 | `geo3d_bbox(min_x, min_y, min_z, max_x, max_y, max_z)` | two opposite corners of the AABB |
-| `geo3d_nearest(x, y, z, k)` | centre `(x, y, z)` and the integer `k` |
+| `geo3d_nearest(x, y, z, k)` | centre `(x, y, z)` and the integer `k`, how many of the documents that match the other clauses to find |
 | `geo3d_polyline((x, y, z, ...), distance_m)` | the vertices `(x, y, z)` in parentheses, one or more, and the maximum distance in metres |
 | `geo3d_polygon((x, y, z, ...), (x, y, z, ...), ...)` | the rings, each of 3 vertices `(x, y, z)` or more in parentheses: the exterior first, then the holes |
 

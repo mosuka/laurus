@@ -523,18 +523,17 @@ Axis-aligned 3D bounding-box search over a 3D ECEF point field.
   - `limit`, `offset` (number, optional)
 - **Returns:** `Promise<SearchResponse>`, without `totalHits`
 
-#### `searchGeo3dNearest(field, x, y, z, k, limit?, offset?, initialRadiusM?, maxRadiusM?)`
+#### `searchGeo3dNearest(field, x, y, z, k, limit?, offset?, maxRadiusM?)`
 
 k-nearest-neighbour search over a 3D ECEF point field. Returns the `k`
-documents closest to `(x, y, z)`. The optional `initialRadiusM` and
-`maxRadiusM` parameters tune the iterative-expansion search cone.
+documents closest to `(x, y, z)`, none farther than `maxRadiusM` metres.
 
 - **Parameters:**
   - `field` (string) -- Geo3d field name.
   - `x`, `y`, `z` (number) -- Centre ECEF coordinate (metres).
   - `k` (number) -- Number of nearest neighbours to return.
   - `limit`, `offset` (number, optional)
-  - `initialRadiusM`, `maxRadiusM` (number, optional)
+  - `maxRadiusM` (number, optional) -- Largest distance of a hit, in metres.
 - **Returns:** `Promise<SearchResponse>`, without `totalHits`
 
 #### `searchGeo3dPolyline(field, vertices, distanceM, limit?, offset?)`

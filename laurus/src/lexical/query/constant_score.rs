@@ -27,7 +27,9 @@ use std::sync::Arc;
 use crate::error::Result;
 use crate::lexical::query::matcher::Matcher;
 use crate::lexical::query::scorer::{ConstantScorer, Scorer};
-use crate::lexical::query::{HighlightTerm, MatcherScorer, Query, QueryShape, check_query_boost};
+use crate::lexical::query::{
+    HighlightTerm, MatcherScorer, NearestScope, Query, QueryShape, check_query_boost,
+};
 use crate::lexical::reader::LexicalIndexReader;
 
 /// A query that matches what the query it wraps matches, and scores each
@@ -219,6 +221,24 @@ impl Query for ConstantScoreQuery {
     /// The wrapped query's: the two match the same documents (Issue #1856).
     fn matches_by_segment(&self) -> bool {
         self.query.matches_by_segment()
+    }
+
+    fn has_nearest(&self) -> bool {
+        self.query.has_nearest()
+    }
+
+    /// This query around the wrapped query's documents (Issue #2142).
+    fn pick_nearest(
+        &self,
+        reader: &dyn LexicalIndexReader,
+        scope: &NearestScope,
+    ) -> Result<Option<Box<dyn Query>>> {
+        Ok(self.query.pick_nearest(reader, scope)?.map(|query| {
+            Box::new(ConstantScoreQuery {
+                query: Arc::from(query),
+                boost: self.boost,
+            }) as Box<dyn Query>
+        }))
     }
 
     /// The wrapped query's key: the two match the same documents.

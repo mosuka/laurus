@@ -221,13 +221,14 @@ created_at:{2024-01-01 TO 2025-01-01}
 
 ### 2D Geographic Queries (`geo_*`)
 
-Four function-style forms target `Geo` (2D latitude / longitude) fields. All
-arguments are signed floats; latitudes / longitudes are in degrees and the
-distance is in metres:
+Five function-style forms target `Geo` (2D latitude / longitude) fields. All
+arguments are signed floats, except `k` (an unsigned integer); latitudes /
+longitudes are in degrees and the distance is in metres:
 
 ```text
 location:geo_distance(lat, lon, distance_m)
 location:geo_bbox(min_lat, min_lon, max_lat, max_lon)
+location:geo_nearest(lat, lon, k)
 location:geo_polygon((lat, lon, lat, lon, ...), (lat, lon, ...), ...)
 location:geo_polyline((lat, lon, lat, lon, ...), distance_m)
 ```
@@ -236,6 +237,7 @@ location:geo_polyline((lat, lon, lat, lon, ...), distance_m)
 | :--- | :--- |
 | `geo_distance(lat, lon, distance_m)` | All docs whose stored `(lat, lon)` lies within `distance_m` metres of the given centre. |
 | `geo_bbox(min_lat, min_lon, max_lat, max_lon)` | All docs whose stored `(lat, lon)` lies inside the latitude / longitude rectangle, edges included. With `min_lon > max_lon` the box crosses the antimeridian (±180°), as in GeoJSON; an edge on exactly ±180° matches points stored with either sign. |
+| `geo_nearest(lat, lon, k)` | The `k` docs whose stored `(lat, lon)` is nearest to the given point, by the distance of `geo_distance` (Issue #2142). See [Nearest documents and other clauses](#nearest-documents-and-other-clauses). The score is `1 / (1 + d / 1000)`, `d` being the distance of the doc's closest point in metres. |
 | `geo_polygon((lat, lon, ...), (lat, lon, ...), ...)` | All docs with a stored `(lat, lon)` inside the polygon (Issue #1596). The first ring is the exterior and the others are holes, each a list of latitude and longitude pairs, closed or not, with at least 3 distinct points. A point on an edge or vertex of the exterior matches, and one on a hole's edge or vertex does not, as in Lucene. An edge takes the shorter way between its two vertices, so an edge from 170 to -170 degrees crosses the antimeridian; an edge wider than 180 degrees needs a vertex in between, and a ring around a pole is rejected. Every hit scores the boost. |
 | `geo_polyline((lat, lon, ...), distance_m)` | All docs with a stored `(lat, lon)` within `distance_m` metres of the polyline through the vertices in order, one or more latitude and longitude pairs (Issue #1596). The distance is on the surface, as `geo_distance`'s: each edge is the shorter great-circle arc between its vertices, and a point past an end is measured to the end, so the ends and corners are round. Unlike a polygon's edges, which are straight in latitude and longitude, a polyline's edges follow great circles: an edge from `(10, 0)` to `(10, 170)` passes near 63.7 degrees north. One vertex reads as `geo_distance`. An edge between antipodal points (or within about 640 m of them) is rejected, since no single shortest arc joins them; an edge across the antimeridian needs nothing special. The score is `1 - d / distance_m`, `d` being the distance of the closest point. |
 
@@ -247,6 +249,12 @@ location:geo_distance(35.6895, 139.6917, 10000)
 
 # Inside an axis-aligned lat/lon bounding box
 location:geo_bbox(35.0, 139.0, 36.0, 140.0)
+
+# The 10 nearest to Tokyo
+location:geo_nearest(35.6895, 139.6917, 10)
+
+# The 10 cafes nearest to Tokyo
++category:cafe +location:geo_nearest(35.6895, 139.6917, 10)
 
 # Across the antimeridian: 175 degrees east to 175 degrees west
 location:geo_bbox(-20.0, 175.0, -15.0, -175.0)
@@ -266,6 +274,26 @@ location:geo_polyline((35.68, 139.76, 35.17, 136.91, 34.69, 135.50), 2000)
 > must lie in `[-90, 90]` and longitudes in `[-180, 180]`; the parser rejects
 > out-of-range values.
 
+#### Nearest documents and other clauses
+
+`geo_nearest` and `geo3d_nearest` pick their `k` documents among those that
+match the other clauses (Issue #2142), so the clauses decide *which* `k`, and
+not how many of the `k` are left:
+
+| Query | Finds |
+| :--- | :--- |
+| `+category:cafe +location:geo_nearest(lat, lon, 10)` | the 10 nearest cafes |
+| `category:cafe AND location:geo_nearest(lat, lon, 10)` | the same |
+| `-category:cafe +location:geo_nearest(lat, lon, 10)` | the 10 nearest places that are not cafes |
+| `category:cafe +location:geo_nearest(lat, lon, 10)` | the 10 nearest places, of any category: the clause without `+` is optional and adds its score to the cafes among them |
+| `category:cafe location:geo_nearest(lat, lon, 10)` | every cafe and the 10 nearest places, of any category: both clauses are optional |
+| `category:cafe -location:geo_nearest(lat, lon, 10)` | every cafe but the 10 nearest cafes |
+| `+(category:cafe OR category:bakery) +location:geo_nearest(lat, lon, 10)` | the 10 nearest of the cafes and the bakeries |
+
+Two nearest clauses do not narrow each other: each picks its own `k`. See
+[GeoNearestQuery](search/lexical_search.md#geonearestquery) for the rules in
+full and for which searches are slow.
+
 ### 3D Geographic Queries (`geo3d_*`)
 
 Five function-style forms target `Geo3d` (3D ECEF Cartesian) fields. All
@@ -283,7 +311,7 @@ position:geo3d_polygon((x, y, z, x, y, z, ...), (x, y, z, ...), ...)
 | :--- | :--- |
 | `geo3d_distance(x, y, z, distance_m)` | All docs whose stored point lies within `distance_m` metres of `(x, y, z)`. |
 | `geo3d_bbox(min_x, min_y, min_z, max_x, max_y, max_z)` | All docs whose stored point lies inside the axis-aligned 3D box. |
-| `geo3d_nearest(x, y, z, k)` | The `k` nearest docs to `(x, y, z)` by Euclidean distance. |
+| `geo3d_nearest(x, y, z, k)` | The `k` nearest docs to `(x, y, z)` by Euclidean distance, [of those that match the other clauses](#nearest-documents-and-other-clauses). The score is `1 / (1 + d / 1000)`, `d` being the distance of the doc's closest point. |
 | `geo3d_polyline((x, y, z, ...), distance_m)` | All docs whose stored point lies within `distance_m` metres of the straight segments through the vertices `(x, y, z)` in order, one or more (Issue #1596). An edge is a chord: midway it runs below the surface by about `L² / 8R` for an edge of length `L`, 196 m for 100 km. One vertex reads as `geo3d_distance`. The score is `1 - d / distance_m`, `d` being the distance of the closest point. |
 | `geo3d_polygon((x, y, z, ...), (x, y, z, ...), ...)` | All docs whose stored point's direction from the Earth's centre is inside the polygon, whatever its height (Issue #1761). The first ring is the exterior and the others are holes, each of 3 vertices `(x, y, z)` or more, closed or not; only a vertex's direction counts. An edge lies on the plane through the centre and its two vertices, as in Lucene's spatial3d. A point on an exterior edge matches and one on a hole's edge does not. The polygon has to lie within a hemisphere. Every hit scores the boost. |
 
@@ -385,11 +413,13 @@ geo3d_nearest  = { ^"geo3d_nearest" ~ "(" ~ signed_float ~ "," ~ signed_float
                  ~ "," ~ signed_float ~ "," ~ unsigned_int ~ ")" }
 geo3d_polyline = { ^"geo3d_polyline" ~ "(" ~ geo_vertices ~ "," ~ signed_float ~ ")" }
 geo3d_polygon  = { ^"geo3d_polygon" ~ "(" ~ geo_vertices ~ ("," ~ geo_vertices)* ~ ")" }
-geo_query      = { geo_distance | geo_bbox | geo_polygon | geo_polyline }
+geo_query      = { geo_distance | geo_bbox | geo_nearest | geo_polygon | geo_polyline }
 geo_distance   = { ^"geo_distance" ~ "(" ~ signed_float ~ "," ~ signed_float
                  ~ "," ~ signed_float ~ ")" }
 geo_bbox       = { ^"geo_bbox" ~ "(" ~ signed_float ~ "," ~ signed_float
                  ~ "," ~ signed_float ~ "," ~ signed_float ~ ")" }
+geo_nearest    = { ^"geo_nearest" ~ "(" ~ signed_float ~ "," ~ signed_float
+                 ~ "," ~ unsigned_int ~ ")" }
 geo_polygon    = { ^"geo_polygon" ~ "(" ~ geo_vertices ~ ("," ~ geo_vertices)* ~ ")" }
 geo_polyline   = { ^"geo_polyline" ~ "(" ~ geo_vertices ~ "," ~ signed_float ~ ")" }
 geo_vertices   = { "(" ~ signed_float ~ ("," ~ signed_float)* ~ ")" }

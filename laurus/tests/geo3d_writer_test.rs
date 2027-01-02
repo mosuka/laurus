@@ -379,8 +379,7 @@ fn geo3d_bbox_query_finds_docs_inside_box() {
 #[test]
 fn geo3d_nearest_query_finds_top_k_in_distance_order() {
     // Index five points along the x-axis at increasing distances from
-    // the origin, then exercise the k-NN query at various k values and
-    // initial-radius settings.
+    // the origin, then exercise the k-NN query at various k values.
     let storage = Arc::new(MemoryStorage::new(MemoryStorageConfig::default()));
     let (index, mut writer) = index_and_writer(storage.clone());
 
@@ -419,14 +418,11 @@ fn geo3d_nearest_query_finds_top_k_in_distance_order() {
     for w in m3.windows(2) {
         assert!(w[0].distance_m <= w[1].distance_m);
     }
-    // Score: monotonically decreasing as distance grows, with the
-    // farthest hit normalized to 0.0 by `1 - distance/max_distance`.
-    assert!(m3[0].score > m3[1].score);
-    assert!(m3[1].score > m3[2].score);
-    assert_eq!(m3[2].score, 0.0);
-    // m3[0] is the closest of the returned top-k; with positions
-    // {1, 10, 100} it scores `1 - 1/100 = 0.99`, very close to 1.0.
-    assert!((m3[0].score - 0.99).abs() < 1e-4);
+    // Score: `1 / (1 + distance in km)`, whatever k is (Issue #2142).
+    for (near, meters) in m3.iter().zip([1.0_f64, 10.0, 100.0]) {
+        assert_eq!(near.score, (1.0 / (1.0 + meters / 1_000.0)) as f32);
+    }
+    assert_eq!(m1[0].score, m3[0].score);
 
     // k > #docs: returns all docs (5).
     let q_all = Geo3dNearestQuery::new("position", center, 100);
@@ -440,18 +436,13 @@ fn geo3d_nearest_query_finds_top_k_in_distance_order() {
     assert!(q0.find_matches(&*reader).unwrap().is_empty());
     assert!(q0.is_empty(&*reader).unwrap());
 
-    // Convergence with a tiny initial radius: even though the loop
-    // starts at 1m (smaller than the closest doc), it must double up
-    // until 5 hits are collected.
-    let q_small_init = Geo3dNearestQuery::new("position", center, 5).with_initial_radius(0.5);
-    let m_si = q_small_init.find_matches(&*reader).unwrap();
-    assert_eq!(m_si.len(), 5);
-    let ids_si: Vec<u64> = m_si.iter().map(|m| m.doc_id).collect();
-    assert_eq!(ids_si, vec![0, 1, 2, 3, 4]);
+    // The largest distance is one a match may be at.
+    let q_near = Geo3dNearestQuery::new("position", center, 5).with_max_radius(100.0);
+    let m_near = q_near.find_matches(&*reader).unwrap();
+    let ids_near: Vec<u64> = m_near.iter().map(|m| m.doc_id).collect();
+    assert_eq!(ids_near, vec![0, 1, 2]);
 
-    // Sparse: query center far from every point. With default initial
-    // radius (1km), the first probe finds nothing — the loop must keep
-    // doubling until the index is exhausted within max_radius.
+    // Query center far from every point.
     let far_center = GeoEcefPoint::new(1_000_000.0, 0.0, 0.0);
     let q_far = Geo3dNearestQuery::new("position", far_center, 2);
     let m_far = q_far.find_matches(&*reader).unwrap();

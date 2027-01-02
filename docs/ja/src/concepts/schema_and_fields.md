@@ -58,7 +58,7 @@ Lexical フィールドは転置インデックス（Inverted Index）を使用�
 | **Float** | `FloatOption` | `add_float_field()` | 64 ビット浮動小数点数。範囲クエリをサポート |
 | **Boolean** | `BooleanOption` | `add_boolean_field()` | `true` / `false` |
 | **DateTime** | `DateTimeOption` | `add_datetime_field()` | UTC タイムスタンプ。範囲クエリをサポート |
-| **Geo** | `GeoOption` | `add_geo_field()` | 緯度/経度のペア。半径検索とバウンディングボックスクエリをサポート |
+| **Geo** | `GeoOption` | `add_geo_field()` | 緯度/経度のペア。半径・バウンディングボックス・近い順・多角形・折れ線のクエリをサポート |
 | **Geo3d** | `Geo3dOption` | `add_geo3d_field()` | 3D ECEF 直交座標ポイント（`x`, `y`, `z`、メートル）。3D 距離検索・バウンディングボックス・k-NN クエリをサポート。詳細は [3D 地理検索](geo3d.md) を参照 |
 | **Bytes** | `BytesOption` | `add_bytes_field()` | バイナリデータ |
 
@@ -481,8 +481,8 @@ let schema = Schema::builder()
 
 `Geo` と `Geo3d` フィールドも同様に `multi_valued = true` を指定できます。
 多値地理フィールドの各ポイントは、それぞれ独立したエントリとしてフィールドの
-BKD tree（`Geo` は 2 次元、`Geo3d` は 3 次元）に登録されます。そのため距離クエリと
-バウンディングボックスクエリ（`Geo3d` では nearest クエリも）は、**いずれかのポイント**が
+BKD tree（`Geo` は 2 次元、`Geo3d` は 3 次元）に登録されます。そのため距離クエリ・
+バウンディングボックスクエリ・nearest クエリは、**いずれかのポイント**が
 条件を満たせばドキュメントにマッチします。ドキュメントは 1 回だけ報告され、
 スコアは条件を満たすポイントのうち最も近いもの（2D バウンディングボックスクエリでは
 ボックス中心に最も近いポイント）で決まります。`Dynamic` ポリシーでは、2D object と

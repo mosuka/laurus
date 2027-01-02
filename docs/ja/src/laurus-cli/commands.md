@@ -599,6 +599,9 @@ laurus search "title:intro*"
 # Range クエリ
 laurus search "price:[10 TO 50]"
 
+# 東京に最も近いカフェ 10 件
+laurus search "+category:cafe +location:geo_nearest(35.6895, 139.6917, 10)"
+
 # 3D 地理クエリ（球 / バウンディングボックス / k-NN）
 laurus search "position:geo3d_distance(-3955182, 3350553, 3700276, 5000)"
 laurus search "position:geo3d_bbox(-4000000, 3300000, 3650000, -3900000, 3400000, 3750000)"

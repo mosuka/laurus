@@ -305,7 +305,6 @@ pub struct JsGeo3dNearestQuery {
     pub y: f64,
     pub z: f64,
     pub k: u32,
-    pub initial_radius_m: Option<f64>,
     pub max_radius_m: Option<f64>,
 }
 
@@ -316,9 +315,6 @@ impl JsGeo3dNearestQuery {
             GeoEcefPoint::new(self.x, self.y, self.z),
             self.k as usize,
         );
-        if let Some(r) = self.initial_radius_m {
-            q = q.with_initial_radius(r);
-        }
         if let Some(r) = self.max_radius_m {
             q = q.with_max_radius(r);
         }

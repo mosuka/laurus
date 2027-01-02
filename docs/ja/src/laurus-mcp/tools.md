@@ -414,7 +414,7 @@ laurus 統一クエリ DSL を使用してドキュメントを検索します�
 | :--- | :--- |
 | `position:geo3d_distance(x, y, z, distance_m)` | `(x, y, z)` を中心とした最大距離（メートル単位）の球 |
 | `position:geo3d_bbox(min_x, min_y, min_z, max_x, max_y, max_z)` | 3D 軸並行バウンディングボックス |
-| `position:geo3d_nearest(x, y, z, k)` | `(x, y, z)` に最も近い k 個の近傍点 |
+| `position:geo3d_nearest(x, y, z, k)` | クエリのほかの句に合うドキュメントのうち、`(x, y, z)` に最も近い `k` 件 |
 | `position:geo3d_polyline((x, y, z, ...), distance_m)` | 頂点 `(x, y, z)` を順につないだ線分から `distance_m` メートル以内 |
 | `position:geo3d_polygon((x, y, z, ...), (x, y, z, ...), ...)` | 地球の中心から見た方向が多角形の内側（高さは問わない）。外周の頂点 `(x, y, z)` を先に、続けて各穴の頂点 |
 

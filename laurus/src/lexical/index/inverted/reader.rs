@@ -3,7 +3,8 @@
 //! This module provides a production-ready inverted index reader that efficiently
 //! handles multiple segments, caching, and optimized posting list access.
 
-use std::collections::BTreeMap;
+use std::collections::binary_heap::PeekMut;
+use std::collections::{BTreeMap, BinaryHeap};
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
@@ -39,7 +40,9 @@ use crate::lexical::index::inverted::query_cache::{
 };
 use crate::lexical::index::inverted::segment::{Membership, SegmentInfo, SegmentKey};
 use crate::lexical::index::inverted::segment_reader_cache::{SegmentLease, SegmentReaderCache};
-use crate::lexical::index::structures::bkd_tree::{BKDReader, BKDTree};
+use crate::lexical::index::structures::bkd_tree::{
+    BKDReader, BKDTree, CellDistance, NearestLeaves,
+};
 use crate::lexical::index::structures::dictionary::BlockMax;
 use crate::lexical::index::structures::dictionary::BlockTermDictionary;
 use crate::lexical::index::structures::dictionary::TermCursor;
@@ -2684,6 +2687,89 @@ impl BKDTree for MultiSegmentBKDTree {
         }
         Ok(Some(estimate))
     }
+
+    /// The leaves of all the segments, nearest first over all of them (Issue
+    /// #2142), so that the nearest points of an index are found in the few
+    /// segments that hold them.
+    fn nearest_leaves<'a>(
+        &'a self,
+        dims: usize,
+        distance: &'a CellDistance<'a>,
+    ) -> Result<Box<dyn NearestLeaves + 'a>> {
+        let mut segments = BinaryHeap::with_capacity(self.trees.len());
+        for (slot, tree) in self.trees.iter().enumerate() {
+            let leaves = tree.nearest_leaves(dims, distance)?;
+            if let Some(bound) = leaves.bound() {
+                segments.push(SegmentLeaves {
+                    bound,
+                    slot,
+                    leaves,
+                });
+            }
+        }
+        Ok(Box::new(MultiSegmentLeaves { segments }))
+    }
+}
+
+/// The [`NearestLeaves`] of a [`MultiSegmentBKDTree`] (Issue #2142).
+struct MultiSegmentLeaves<'a> {
+    /// The segments with points left to read, the one with the nearest cell
+    /// on top.
+    segments: BinaryHeap<SegmentLeaves<'a>>,
+}
+
+/// The leaves of one segment of a [`MultiSegmentLeaves`].
+struct SegmentLeaves<'a> {
+    /// The leaves' [`bound`](NearestLeaves::bound).
+    bound: f64,
+    /// The segment's place in the index, which decides between two segments
+    /// of the same bound.
+    slot: usize,
+    leaves: Box<dyn NearestLeaves + 'a>,
+}
+
+impl Ord for SegmentLeaves<'_> {
+    /// The segment with the nearest cell is the greatest, for a max-heap.
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .bound
+            .total_cmp(&self.bound)
+            .then_with(|| other.slot.cmp(&self.slot))
+    }
+}
+
+impl PartialOrd for SegmentLeaves<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for SegmentLeaves<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for SegmentLeaves<'_> {}
+
+impl NearestLeaves for MultiSegmentLeaves<'_> {
+    fn bound(&self) -> Option<f64> {
+        self.segments.peek().map(|segment| segment.bound)
+    }
+
+    fn advance(&mut self, visit: &mut dyn FnMut(u64, &[f64])) -> Result<()> {
+        let Some(mut nearest) = self.segments.peek_mut() else {
+            return Ok(());
+        };
+        nearest.leaves.advance(visit)?;
+        match nearest.leaves.bound() {
+            Some(bound) => nearest.bound = bound,
+            None => {
+                PeekMut::pop(nearest);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Lock-free snapshot of every segment deletion bitmap that has any
@@ -2783,6 +2869,45 @@ impl BKDTree for DeletionFilteringBKDTree {
         relate: &dyn Fn(&[f64], &[f64]) -> crate::lexical::index::structures::visitor::CellRelation,
     ) -> Result<Option<u64>> {
         self.inner.estimate_point_count(relate)
+    }
+
+    /// The inner tree's leaves, without the points of deleted documents
+    /// (Issue #2142).
+    fn nearest_leaves<'a>(
+        &'a self,
+        dims: usize,
+        distance: &'a CellDistance<'a>,
+    ) -> Result<Box<dyn NearestLeaves + 'a>> {
+        let inner = self.inner.nearest_leaves(dims, distance)?;
+        if self.snapshot.is_empty() {
+            return Ok(inner);
+        }
+        Ok(Box::new(LiveLeaves {
+            inner,
+            snapshot: &self.snapshot,
+        }))
+    }
+}
+
+/// [`NearestLeaves`] decorator that drops the points of the documents that
+/// the snapshot marks as deleted (Issue #2142).
+struct LiveLeaves<'a> {
+    inner: Box<dyn NearestLeaves + 'a>,
+    snapshot: &'a DeletionSnapshot,
+}
+
+impl NearestLeaves for LiveLeaves<'_> {
+    fn bound(&self) -> Option<f64> {
+        self.inner.bound()
+    }
+
+    fn advance(&mut self, visit: &mut dyn FnMut(u64, &[f64])) -> Result<()> {
+        let snapshot = self.snapshot;
+        self.inner.advance(&mut |doc_id, point| {
+            if !snapshot.is_deleted(doc_id) {
+                visit(doc_id, point);
+            }
+        })
     }
 }
 

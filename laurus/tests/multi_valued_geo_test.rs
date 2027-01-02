@@ -18,7 +18,7 @@ use std::sync::Arc;
 use laurus::lexical::core::field::{FieldOption, Geo3dOption, GeoOption, TextOption};
 use laurus::lexical::query::geo::{GeoBoundingBoxQuery, GeoDistanceQuery};
 use laurus::lexical::query::{
-    Geo3dBoundingBoxQuery, Geo3dDistanceQuery, Geo3dNearestQuery, GeoPoint, Query,
+    Geo3dBoundingBoxQuery, Geo3dDistanceQuery, Geo3dNearestQuery, GeoNearestQuery, GeoPoint, Query,
 };
 use laurus::lexical::{LexicalIndexConfig, LexicalSearchRequest, LexicalStore};
 use laurus::storage::Storage;
@@ -247,6 +247,41 @@ fn geo_array_document_is_reported_once_with_its_closest_point() {
         score(2),
         score(3)
     );
+}
+
+/// The nearest documents are told by their closest points, each once, with a
+/// tree of the points and, for a field that is only stored, without one
+/// (Issue #2142).
+#[test]
+fn geo_array_nearest_query_ranks_by_the_closest_point() {
+    for indexed in [true, false] {
+        let store = geo_store(indexed, true, true);
+        store.upsert_document(1, geo_array_doc(&[OSAKA])).unwrap();
+        store
+            .upsert_document(2, geo_array_doc(&[SAPPORO, OSAKA, TOKYO, YOKOHAMA]))
+            .unwrap();
+        store.upsert_document(3, geo_doc(YOKOHAMA)).unwrap();
+        store
+            .upsert_document(4, Document::builder().add_text("tag", "nowhere").build())
+            .unwrap();
+        store.upsert_document(5, geo_array_doc(&[SAPPORO])).unwrap();
+        store.commit().unwrap();
+
+        let nearest = |k| GeoNearestQuery::new("location", point(TOKYO), k);
+        let ids = |query: GeoNearestQuery| -> Vec<u64> {
+            let hits = search_hits(&store, Box::new(query));
+            hits.iter().map(|(id, _)| *id).collect()
+        };
+        assert_eq!(ids(nearest(2)), [2, 3], "indexed {indexed}");
+        assert_eq!(ids(nearest(10)), [2, 3, 1, 5], "indexed {indexed}");
+        let within = nearest(10).with_max_radius(50_000.0);
+        assert_eq!(ids(within), [2, 3], "indexed {indexed}");
+        assert_eq!(
+            search_hits(&store, Box::new(nearest(1).with_boost(2.0))),
+            [(2, 2.0)],
+            "indexed {indexed}"
+        );
+    }
 }
 
 /// Bounding-box queries use the same any-match semantics and dedup.

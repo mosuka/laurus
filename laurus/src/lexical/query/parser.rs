@@ -51,7 +51,8 @@ use crate::lexical::query::boolean::{BooleanClause, BooleanQuery, Occur};
 use crate::lexical::query::constant_score::ConstantScoreQuery;
 use crate::lexical::query::fuzzy::FuzzyQuery;
 use crate::lexical::query::geo::{
-    GeoBoundingBoxQuery, GeoDistanceQuery, GeoPolygonQuery, GeoPolylineQuery,
+    GeoBoundingBoxQuery, GeoDistanceQuery, GeoNearestQuery, GeoPoint, GeoPolygonQuery,
+    GeoPolylineQuery,
 };
 use crate::lexical::query::geo3d::{
     Geo3dBoundingBoxQuery, Geo3dDistanceQuery, Geo3dNearestQuery, Geo3dPolygon, Geo3dPolygonQuery,
@@ -594,41 +595,19 @@ impl LexicalQueryParser {
         field: &str,
     ) -> Result<Box<dyn Query>> {
         // Grammar: x (signed_float), y, z, k (unsigned_int).
-        let mut floats: Vec<f64> = Vec::with_capacity(3);
-        let mut k: Option<usize> = None;
-        for inner in pair.into_inner() {
-            match inner.as_rule() {
-                Rule::signed_float => {
-                    let s = inner.as_str();
-                    let v = s.parse::<f64>().map_err(|e| {
-                        LaurusError::parse(format!("geo3d_nearest: invalid float '{s}': {e}"))
-                    })?;
-                    floats.push(v);
-                }
-                Rule::unsigned_int => {
-                    let s = inner.as_str();
-                    let parsed = s.parse::<usize>().map_err(|e| {
-                        LaurusError::parse(format!("geo3d_nearest: invalid integer '{s}': {e}"))
-                    })?;
-                    k = Some(parsed);
-                }
-                _ => {}
-            }
-        }
-        if floats.len() != 3 {
+        let (point, k) = nearest_arguments(pair, "geo3d_nearest")?;
+        let [x, y, z] = point[..] else {
             return Err(LaurusError::parse(format!(
                 "geo3d_nearest expects 3 coordinate arguments before k, got {}",
-                floats.len()
+                point.len()
             )));
-        }
-        let k = k.ok_or_else(|| {
-            LaurusError::parse("geo3d_nearest expects k as the 4th argument".to_string())
-        })?;
-        let center = GeoEcefPoint::new(floats[0], floats[1], floats[2]);
+        };
+        let center = GeoEcefPoint::new(x, y, z);
         Ok(Box::new(Geo3dNearestQuery::new(field, center, k)))
     }
 
-    /// Parse a 2D geo query (`geo_distance` or `geo_bbox`). Both require a
+    /// Parse a 2D geo query (`geo_distance`, `geo_bbox`, `geo_nearest`,
+    /// `geo_polygon` or `geo_polyline`). Each requires a
     /// target field; the DSL rejects bare invocations like
     /// `geo_distance(...)` without a `field:` prefix.
     fn parse_geo_query(
@@ -648,6 +627,7 @@ impl LexicalQueryParser {
             match inner.as_rule() {
                 Rule::geo_distance => return self.parse_geo_distance(inner, field),
                 Rule::geo_bbox => return self.parse_geo_bbox(inner, field),
+                Rule::geo_nearest => return self.parse_geo_nearest(inner, field),
                 Rule::geo_polygon => return self.parse_geo_polygon(inner, field),
                 Rule::geo_polyline => return self.parse_geo_polyline(inner, field),
                 _ => {}
@@ -655,7 +635,7 @@ impl LexicalQueryParser {
         }
         Err(LaurusError::parse(
             "Invalid 2D geo query \
-             (expected geo_distance / geo_bbox / geo_polygon / geo_polyline)"
+             (expected geo_distance / geo_bbox / geo_nearest / geo_polygon / geo_polyline)"
                 .to_string(),
         ))
     }
@@ -734,6 +714,26 @@ impl LexicalQueryParser {
             GeoDistanceQuery::within_radius(field, args[0], args[1], args[2])
                 .map_err(|e| LaurusError::parse(format!("invalid geo_distance arguments: {e}")))?,
         ))
+    }
+
+    /// `field:geo_nearest(lat, lon, k)`: the `k` documents nearest to the
+    /// point, among those that match the clauses beside it (Issue #2142).
+    fn parse_geo_nearest(
+        &self,
+        pair: pest::iterators::Pair<Rule>,
+        field: &str,
+    ) -> Result<Box<dyn Query>> {
+        // Grammar: lat, lon (signed_float), k (unsigned_int).
+        let (point, k) = nearest_arguments(pair, "geo_nearest")?;
+        let [lat, lon] = point[..] else {
+            return Err(LaurusError::parse(format!(
+                "geo_nearest expects 2 coordinate arguments before k, got {}",
+                point.len()
+            )));
+        };
+        let center = GeoPoint::try_new(lat, lon)
+            .map_err(|e| LaurusError::parse(format!("invalid geo_nearest arguments: {e}")))?;
+        Ok(Box::new(GeoNearestQuery::new(field, center, k)))
     }
 
     fn parse_geo_bbox(
@@ -1967,6 +1967,33 @@ fn polyline_arguments(pair: pest::iterators::Pair<Rule>) -> Result<(Vec<f64>, f6
             distance.len()
         ))),
     }
+}
+
+/// The arguments of `function`, a nearest query: the coordinates of its
+/// center, as many as it has, and its `k`.
+fn nearest_arguments(
+    pair: pest::iterators::Pair<Rule>,
+    function: &str,
+) -> Result<(Vec<f64>, usize)> {
+    let mut point = Vec::with_capacity(3);
+    let mut k = None;
+    for inner in pair.into_inner() {
+        let text = inner.as_str();
+        match inner.as_rule() {
+            Rule::signed_float => point.push(text.parse::<f64>().map_err(|e| {
+                LaurusError::parse(format!("{function}: invalid float '{text}': {e}"))
+            })?),
+            Rule::unsigned_int => {
+                k = Some(text.parse::<usize>().map_err(|e| {
+                    LaurusError::parse(format!("{function}: invalid integer '{text}': {e}"))
+                })?);
+            }
+            _ => {}
+        }
+    }
+    let k =
+        k.ok_or_else(|| LaurusError::parse(format!("{function} expects k as its last argument")))?;
+    Ok((point, k))
 }
 
 fn collect_signed_floats(pair: pest::iterators::Pair<Rule>) -> Result<Vec<f64>> {
@@ -3549,8 +3576,12 @@ mod tests {
         let q = parser
             .parse("position:geo3d_nearest(1000.5, 2000.5, 3000.5, 5)")
             .unwrap();
-        let dbg = format!("{q:?}");
-        assert!(dbg.contains("Geo3dNearestQuery"), "got: {dbg}");
+        let nearest = q
+            .as_any()
+            .downcast_ref::<Geo3dNearestQuery>()
+            .expect("a geo3d_nearest builds a Geo3dNearestQuery");
+        assert_eq!(nearest.center(), GeoEcefPoint::new(1000.5, 2000.5, 3000.5));
+        assert_eq!(nearest.k(), 5);
     }
 
     #[test]
@@ -3642,6 +3673,77 @@ mod tests {
             .unwrap_err();
         let msg = format!("{err:?}");
         assert!(msg.contains("invalid geo_bbox arguments"), "got: {msg}");
+    }
+
+    /// Issue #2142: the center and `k`, signs and exponents included, in a
+    /// function name of any case.
+    #[test]
+    fn test_geo_nearest_arguments() {
+        let parser = create_test_parser().with_default_field("content");
+        for (dsl, center, k) in [
+            (
+                "location:geo_nearest(40.7128, -74.0060, 10)",
+                (40.7128, -74.006),
+                10,
+            ),
+            ("location:GEO_NEAREST( -9e1 ,180,0 )", (-90.0, 180.0), 0),
+        ] {
+            let query = parser.parse(dsl).unwrap();
+            let nearest = query
+                .as_any()
+                .downcast_ref::<GeoNearestQuery>()
+                .unwrap_or_else(|| panic!("{dsl}: {query:?}"));
+            assert_eq!(nearest.field(), "location", "{dsl}");
+            assert_eq!(
+                (nearest.center().lat, nearest.center().lon),
+                center,
+                "{dsl}"
+            );
+            assert_eq!(nearest.k(), k, "{dsl}");
+            assert_eq!(
+                nearest.max_radius_m(),
+                GeoNearestQuery::DEFAULT_MAX_RADIUS_M
+            );
+        }
+    }
+
+    /// Issue #2142: a center that is not on the sphere, a `k` that is not a
+    /// whole number, other arguments and no field are all errors.
+    #[test]
+    fn test_geo_nearest_rejections() {
+        let parser = create_test_parser().with_default_field("content");
+        let mut wrong = Vec::new();
+        for (dsl, message) in [
+            (
+                "location:geo_nearest(95.0, 0.0, 10)",
+                "invalid geo_nearest arguments",
+            ),
+            (
+                "location:geo_nearest(0.0, -180.5, 10)",
+                "invalid geo_nearest arguments",
+            ),
+            (
+                "location:geo_nearest(0, 0, 99999999999999999999999)",
+                "geo_nearest: invalid integer",
+            ),
+            (
+                "geo_nearest(0, 0, 1)",
+                "2D geo queries require an explicit field prefix",
+            ),
+            ("location:geo_nearest(0, 0)", ""),
+            ("location:geo_nearest(0, 0, 1.5)", ""),
+            ("location:geo_nearest(0, 0, -1)", ""),
+            ("location:geo_nearest(0, 0, 0, 1)", ""),
+        ] {
+            match parser.parse(dsl) {
+                Ok(query) => wrong.push(format!("{dsl} is {query:?}")),
+                Err(err) if !format!("{err}").contains(message) => {
+                    wrong.push(format!("{dsl}: {err}"))
+                }
+                Err(_) => {}
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]

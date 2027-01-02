@@ -710,14 +710,14 @@ Axis-aligned 3D bounding-box search.
 ```ruby
 Laurus::Geo3dNearestQuery.k_nearest(
   field, x, y, z, k,
-  initial_radius_m: nil,
   max_radius_m: nil,
 )
 ```
 
-k-nearest-neighbour search over a 3D ECEF point field. The optional
-`initial_radius_m:` and `max_radius_m:` keyword arguments tune the
-iterative-expansion search cone.
+k-nearest-neighbour search over a 3D ECEF point field: the `k` documents
+closest to `(x, y, z)`, of those that match the other clauses of the Boolean
+query it is in ([which ones count](../concepts/search/lexical_search.md#geonearestquery)).
+No document farther than `max_radius_m:` metres matches.
 
 ### Geo3dPolylineQuery
 

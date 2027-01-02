@@ -582,6 +582,11 @@ pub(crate) enum Site {
     /// before every term in a segment that builds the lists from its stored
     /// documents.
     Postings,
+    /// The documents nearest to a center, as a nearest query looks for them:
+    /// once the points read since the last check, in the order of their
+    /// distance, are [`CHECK_INTERVAL`], and at every so many documents
+    /// matched or measured (Issue #2142).
+    Nearest,
     /// A lexical scan loop, at each document read.
     Scan,
     /// Counting a lexical query's matches.
@@ -614,6 +619,7 @@ impl Site {
             Site::Filter => "while reading the filter's documents",
             Site::Terms | Site::TermBlocks => "while expanding the query's terms",
             Site::Postings => "while reading the postings of the query's terms",
+            Site::Nearest => "while looking for the nearest documents",
             Site::Scan => "while scanning postings",
             Site::Count => "while counting matches",
             Site::VectorSegment => "while searching vector segments",

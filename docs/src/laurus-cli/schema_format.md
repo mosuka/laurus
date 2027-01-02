@@ -190,7 +190,7 @@ doc_values = true
 
 #### Geo
 
-Geographic point field (latitude/longitude). Supports radius and bounding box queries.
+Geographic point field (latitude/longitude). Supports the `geo_distance` (radius), `geo_bbox` (bounding box), `geo_nearest` (k-NN), `geo_polygon` and `geo_polyline` queries.
 
 ```toml
 [fields.location.Geo]
@@ -202,7 +202,7 @@ doc_values = true
 
 | Option | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `indexed` | `bool` | `true` | Enables geo queries (radius, bounding box) |
+| `indexed` | `bool` | `true` | Enables geo queries (`geo_distance`, `geo_bbox`, `geo_nearest`, `geo_polygon`, `geo_polyline`) |
 | `stored` | `bool` | `true` | Stores the original value |
 | `multi_valued` | `bool` | `false` | Accept arrays of points; distance / bounding-box queries match if **any** point satisfies the predicate (Lucene-style "any match"), scoring the document by its closest point |
 | `doc_values` | `bool` | `true` | See [Common option: `doc_values`](#common-option-doc_values) below |

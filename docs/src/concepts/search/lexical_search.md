@@ -508,6 +508,81 @@ field scan the stored documents. In a Boolean query, the polyline may check
 the documents of a more selective clause from DocValues instead; see
 [GeoDistanceQuery / GeoBoundingBoxQuery](#geodistancequery--geoboundingboxquery).
 
+### GeoNearestQuery
+
+Match the `k` documents of a `Geo` field nearest to a point (Issue #2142),
+without a radius to guess: the 10 cafes nearest to here.
+
+```rust
+use laurus::lexical::TermQuery;
+use laurus::lexical::query::boolean::BooleanQueryBuilder;
+use laurus::lexical::query::geo::{GeoNearestQuery, GeoPoint};
+
+let tokyo_station = GeoPoint::try_new(35.6812, 139.7671)?;
+
+// The 10 documents nearest to Tokyo Station, none farther than 5 km
+let nearest = GeoNearestQuery::new("location", tokyo_station, 10)
+    .with_max_radius(5_000.0);
+
+// The 10 nearest cafes, none farther than 5 km
+let query = BooleanQueryBuilder::new()
+    .filter(Box::new(TermQuery::new("category", "cafe")))
+    .must(Box::new(nearest))
+    .build();
+```
+
+Beside other clauses, the `k` are picked among the documents that match
+them. The query above finds 10 cafes when there are 10 within 5 km, however
+many other places are nearer, and not the cafes among the 10 nearest places:
+
+| Beside the nearest query | It picks among |
+| :--- | :--- |
+| a `Must` or a `Filter` clause | the documents that match the clause |
+| a `MustNot` clause | the documents that do not match it |
+| a `Should` clause | all documents: an optional clause adds its score to those it matches |
+| `Should` clauses of which a match needs some, as `minimum_should_match` of them or, in a Boolean query without a `Must` or `Filter` clause, one | the documents that match as many, where the nearest query is not one of the `Should` clauses. Where it is, one fewer |
+| another nearest query | all documents: each picks its own `k`, so two in `Must` clauses match the documents that both pick |
+| the request's [`filter_query`](../../laurus/engine.md) | the documents that match it |
+
+The clauses of every Boolean query around the nearest query count, in
+whichever clause of them it is. As a `MustNot` clause beside a `Must` one,
+it leaves out the `k` nearest of the documents that match the `Must` clause.
+A nearest query in the `filter_query` picks among all documents: what a
+`filter_query` lets through does not depend on the query.
+
+The distance is the one on the sphere that `GeoDistanceQuery` measures. A
+document with several points is as far as its nearest point, and of two
+documents equally far, the one indexed first is the nearer. A document `d`
+metres away scores `1 / (1 + d / 1000)`, times the query's boost: 1 at the
+point, 0.5 at 1 km, 0.1 at 9 km. The score of a document does not depend on
+`k` or on the other documents. Scores are 32-bit numbers, so two documents
+whose distances are almost the same, within about a millimetre at 5 km or a
+metre at 10,000 km, may score the same, and are then in the order of their
+ids; which `k` are picked is decided by the distances.
+
+The search reads the field's BKD tree from the cells nearest to the point
+outwards and stops when no cell left can hold a nearer document, so its time
+grows with `k`, and not with the number of documents around the point.
+Beside other clauses, it looks at the nearest documents in rounds, each of 8
+times as many as the one before, until `k` match the clauses. Once the
+documents that match the clauses are few against the next round, and the
+field has DocValues, it measures the distances of those documents instead.
+The first such search reads the field's whole DocValues column, as
+[the check of a geo clause](#geodistancequery--geoboundingboxquery) does.
+The slowest search is one whose clauses match a large share of the documents
+but none near the point, such as the restaurants nearest to Tokyo Station
+that are not in Tokyo: its time grows with the number of documents.
+
+A search with a nearest query picks the documents over the whole index, and
+then searches the whole index rather than segment by segment. The time
+limit and the cancellation of a request stop the picking too, and a search
+that [allows partial results](../../laurus/engine.md#partial-results) keeps the
+nearest documents found by then, except in a `MustNot` clause.
+
+A field with `indexed = false, stored = true` has no BKD tree: the points of
+every document that matches the clauses are then read from the stored
+documents.
+
 ### Geo3dDistanceQuery / Geo3dBoundingBoxQuery / Geo3dNearestQuery
 
 Three queries target 3D `Geo3d` fields backed by ECEF Cartesian coordinates
@@ -531,9 +606,8 @@ let min = GeoEcefPoint::new(-4_000_000.0, 3_300_000.0, 3_650_000.0);
 let max = GeoEcefPoint::new(-3_900_000.0, 3_400_000.0, 3_750_000.0);
 let q = Geo3dBoundingBoxQuery::new("position", min, max)?;
 
-// k-NN: 10 nearest neighbours, with a custom radius schedule
+// k-NN: the 10 nearest documents, none farther than 1,000 km
 let q = Geo3dNearestQuery::new("position", centre, 10)
-    .with_initial_radius(500.0)
     .with_max_radius(1_000_000.0);
 ```
 
@@ -541,7 +615,7 @@ let q = Geo3dNearestQuery::new("position", centre, 10)
 | :--- | :--- |
 | `Geo3dDistanceQuery` | `1 - distance / radius`, clamped to `[0, 1]`. |
 | `Geo3dBoundingBoxQuery` | Constant `1.0` for every match. |
-| `Geo3dNearestQuery` | Normalised so the closest hit is `1.0`, the farthest in the returned set is `0.0`. |
+| `Geo3dNearestQuery` | `1 / (1 + distance / 1000)`: `1.0` at the centre, `0.5` at 1 km. |
 
 Geo3d queries require the field to be indexed (`indexed = true`, the
 default): they need the field's BKD tree and return no hits from segments
@@ -550,8 +624,10 @@ Boolean query, a `Geo3dDistanceQuery` or a `Geo3dBoundingBoxQuery` may
 check the documents of a more selective clause from DocValues instead, in
 the segments with a tree; see
 [GeoDistanceQuery / GeoBoundingBoxQuery](#geodistancequery--geoboundingboxquery).
-`Geo3dNearestQuery` always walks the tree, as it needs the nearest
-documents of the whole index.
+
+Beside other clauses, a `Geo3dNearestQuery` picks its `k` among the
+documents that match them, by the same rules and in the same way as
+[GeoNearestQuery](#geonearestquery) (Issue #2142).
 
 ### Geo3dPolylineQuery
 
@@ -727,8 +803,8 @@ documents that cannot reach it
 ([#1866](https://github.com/mosuka/laurus/issues/1866)). A document that
 ties that score is not skipped, so the top-K is the one the search returns
 without sharing it. A query whose matches cannot be decided segment by
-segment, such as one holding a `Geo3dNearestQuery`, is searched over the
-whole index instead
+segment, such as one holding a `GeoNearestQuery` or a `Geo3dNearestQuery`,
+is searched over the whole index instead
 ([#1869](https://github.com/mosuka/laurus/issues/1869)).
 
 The thread that calls such a search, a field-sorted one

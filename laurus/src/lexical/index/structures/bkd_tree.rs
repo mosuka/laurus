@@ -6,7 +6,9 @@
 //! (AABBs) so the reader can prune subtrees with Inside / Outside / Crosses
 //! logic. The trait [`BKDTree`] exposes the low-level
 //! [`intersect`](BKDTree::intersect) primitive plus a default
-//! [`range_search`](BKDTree::range_search) wrapper.
+//! [`range_search`](BKDTree::range_search) wrapper, and
+//! [`nearest_leaves`](BKDTree::nearest_leaves), which reads the leaves in
+//! the order of their distance to a center (Issue #2142).
 
 use super::aabb::AABB;
 use super::visitor::{CellRelation, IntersectVisitor, RangeQueryVisitor};
@@ -14,22 +16,53 @@ use crate::error::Result;
 use crate::storage::structured::{StructReader, StructWriter};
 use crate::storage::{Storage, StorageInput, StorageOutput};
 use crate::util::alloc_bounds::{checked_capacity, checked_len_u64};
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
 use std::io::SeekFrom;
 use std::sync::Arc;
 
+/// A lower bound of the distance from a center to every point of a cell,
+/// given the cell's per-dimension minimum and maximum: no point of the cell
+/// is nearer. What the distance is, and in what unit, is the caller's.
+pub type CellDistance<'a> = dyn Fn(&[f64], &[f64]) -> f64 + 'a;
+
+/// A tree's leaves, read in the order of their distance to a center, as
+/// [`BKDTree::nearest_leaves`] gives them (Issue #2142).
+///
+/// A caller that looks for the nearest points calls
+/// [`advance`](Self::advance) until [`bound`](Self::bound) tells that the
+/// points left are farther than those it keeps.
+pub trait NearestLeaves {
+    /// The lower bound of the distance of the points not read yet, or `None`
+    /// once every point is read.
+    fn bound(&self) -> Option<f64>;
+
+    /// Read the cell that [`bound`](Self::bound) is of. The points of a leaf
+    /// go to `visit`, each with its document; an inner cell gives none, and
+    /// its two children take its place.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the tree cannot be read or is corrupted. The
+    /// leaves are not to be used after one.
+    fn advance(&mut self, visit: &mut dyn FnMut(u64, &[f64])) -> Result<()>;
+}
+
 /// Trait for BKD Tree implementations (in-memory or disk-based).
 ///
-/// Implementations expose two query primitives:
+/// Implementations expose three query primitives:
 ///
 /// - [`BKDTree::intersect`] is the low-level Lucene-style traversal: the
 ///   reader walks the tree once, calling the visitor's `compare` method on
 ///   each subtree's AABB (Inside / Outside / Crosses) and either pruning,
 ///   collecting, or descending accordingly. This is the building block for
-///   sphere queries, k-NN, and any custom shape that fits the visitor API.
+///   sphere queries and any custom shape that fits the visitor API.
+/// - [`BKDTree::nearest_leaves`] reads the leaves nearest to a center first,
+///   for the queries of the `k` nearest points (Issue #2142).
 /// - [`BKDTree::range_search`] is the legacy axis-aligned range API. It is
 ///   provided as a default method that builds a [`RangeQueryVisitor`] and
-///   delegates to `intersect`, so concrete `BKDTree` implementations only
-///   need to supply `intersect`.
+///   delegates to `intersect`, so concrete `BKDTree` implementations need
+///   not supply it.
 pub trait BKDTree: Send + Sync + std::fmt::Debug {
     /// Walk the tree, dispatching subtree pruning decisions and per-point
     /// candidates to `visitor`.
@@ -42,6 +75,26 @@ pub trait BKDTree: Send + Sync + std::fmt::Debug {
     /// - `CellRelation::Crosses` leaves expose every (doc_id, point) pair
     ///   via `visit` so the visitor can perform the final per-point check.
     fn intersect(&self, visitor: &mut dyn IntersectVisitor) -> Result<()>;
+
+    /// The leaves, to be read nearest first by `distance` (Issue #2142).
+    ///
+    /// A tree whose points have other than `dims` dimensions gives no leaf,
+    /// as an empty one does: `distance` never sees a cell it would index
+    /// past.
+    ///
+    /// # Arguments
+    ///
+    /// * `dims` - The dimensions of the points `distance` measures.
+    /// * `distance` - The lower bound of a cell's distance to the center.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the tree cannot be read.
+    fn nearest_leaves<'a>(
+        &'a self,
+        dims: usize,
+        distance: &'a CellDistance<'a>,
+    ) -> Result<Box<dyn NearestLeaves + 'a>>;
 
     /// This tree's global value range on dimension `dim`, plus the
     /// number of points it covers, without walking the tree.
@@ -1434,22 +1487,11 @@ impl BKDReader {
         }
         *nodes_left -= 1;
         let num_dims = self.header.num_dims as usize;
-        // left_min, left_max, right_min, right_max, after the split
-        // dimension (u32) and value (f64).
         let mut boxes = [0.0_f64; 4 * MAX_DIMS as usize];
         reader.seek(SeekFrom::Start(offset))?;
         let node_size = index_node_size(self.header.num_dims) as usize;
-        let (left_offset, right_offset) = reader.read_raw_with(node_size, |bytes| {
-            // 12 bytes of split, 32 per dimension of boxes, then 2 offsets.
-            let (words, _) = bytes[12..].as_chunks::<8>();
-            for (value, word) in boxes.iter_mut().zip(&words[..4 * num_dims]) {
-                *value = f64::from_le_bytes(*word);
-            }
-            let offsets = &words[4 * num_dims..];
-            (
-                u64::from_le_bytes(offsets[0]),
-                u64::from_le_bytes(offsets[1]),
-            )
+        let [left_offset, right_offset] = reader.read_raw_with(node_size, |bytes| {
+            parse_children(bytes, num_dims, &mut boxes)
         })?;
         self.check_child_offset(offset, left_offset)?;
         self.check_child_offset(offset, right_offset)?;
@@ -1898,6 +1940,32 @@ fn index_node_size(num_dims: u32) -> u64 {
     28 + 32 * num_dims as u64
 }
 
+/// Parse `bytes`, an internal node's as laid out on [`BKD_VERSION`]: its
+/// children's boxes into `boxes`, as left minimum, left maximum, right
+/// minimum and right maximum, each of `num_dims` values.
+///
+/// # Returns
+///
+/// The offsets of the left child and the right one, not checked.
+#[inline]
+fn parse_children(
+    bytes: &[u8],
+    num_dims: usize,
+    boxes: &mut [f64; 4 * MAX_DIMS as usize],
+) -> [u64; 2] {
+    // 12 bytes of split dimension (u32) and value (f64), 32 per dimension of
+    // boxes, then 2 offsets.
+    let (words, _) = bytes[12..].as_chunks::<8>();
+    for (value, word) in boxes.iter_mut().zip(&words[..4 * num_dims]) {
+        *value = f64::from_le_bytes(*word);
+    }
+    let offsets = &words[4 * num_dims..];
+    [
+        u64::from_le_bytes(offsets[0]),
+        u64::from_le_bytes(offsets[1]),
+    ]
+}
+
 /// The first `len` elements of `buf`, growing it with `Vec::resize` if it
 /// is shorter. Never shrinks it, so a buffer reused across leaves allocates
 /// only for the largest one.
@@ -1973,6 +2041,149 @@ impl BKDTree for BKDReader {
             self.intersect_subtree(&mut reader, root_offset, 1, visitor, &mut scratch)
         }
     }
+
+    /// The file is opened when its first cell is read: of an index's many
+    /// segments, a search for the nearest points reads the few that hold
+    /// them (Issue #2142).
+    fn nearest_leaves<'a>(
+        &'a self,
+        dims: usize,
+        distance: &'a CellDistance<'a>,
+    ) -> Result<Box<dyn NearestLeaves + 'a>> {
+        let mut cells = BinaryHeap::new();
+        if self.header.total_point_count > 0 && self.header.num_dims as usize == dims {
+            cells.push(NearCell {
+                distance: distance(&self.header.min_values, &self.header.max_values),
+                offset: self.header.root_node_offset,
+                depth: 1,
+            });
+        }
+        Ok(Box::new(BKDNearestLeaves {
+            tree: self,
+            distance,
+            reader: None,
+            cells,
+            scratch: IntersectScratch::new(0),
+        }))
+    }
+}
+
+/// A cell of a tree that [`BKDNearestLeaves`] has not read yet.
+struct NearCell {
+    /// The lower bound of the distance of its points.
+    distance: f64,
+    /// Where its node or leaf is in the file.
+    offset: u64,
+    /// How many levels down from the root it is (the root is 1).
+    depth: u32,
+}
+
+impl Ord for NearCell {
+    /// The nearest cell is the greatest, for a max-heap; of two at the same
+    /// distance, the one that comes first in the file.
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .distance
+            .total_cmp(&self.distance)
+            .then_with(|| other.offset.cmp(&self.offset))
+    }
+}
+
+impl PartialOrd for NearCell {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for NearCell {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for NearCell {}
+
+/// The [`NearestLeaves`] of a [`BKDReader`] (Issue #2142): a best-first walk,
+/// which keeps the cells it has met and not read, and reads the nearest.
+struct BKDNearestLeaves<'a> {
+    tree: &'a BKDReader,
+    distance: &'a CellDistance<'a>,
+    /// The tree's file, once a cell of it is read.
+    reader: Option<StructReader<Box<dyn StorageInput>>>,
+    /// The cells to read, the nearest on top.
+    cells: BinaryHeap<NearCell>,
+    scratch: IntersectScratch,
+}
+
+impl NearestLeaves for BKDNearestLeaves<'_> {
+    fn bound(&self) -> Option<f64> {
+        self.cells.peek().map(|cell| cell.distance)
+    }
+
+    fn advance(&mut self, visit: &mut dyn FnMut(u64, &[f64])) -> Result<()> {
+        let Some(cell) = self.cells.pop() else {
+            return Ok(());
+        };
+        let tree = self.tree;
+        let reader = match &mut self.reader {
+            Some(reader) => reader,
+            None => {
+                let reader = StructReader::new(tree.storage.open_input(&tree.path)?)?;
+                // The most internal nodes the file can hold, as in
+                // `intersect` (Issue #1937).
+                self.scratch.nodes_left =
+                    reader.size().saturating_sub(tree.header.index_start_offset)
+                        / index_node_size(tree.header.num_dims);
+                self.reader.insert(reader)
+            }
+        };
+        if cell.offset < tree.header.index_start_offset {
+            #[cfg(test)]
+            test_hooks::record_near_leaf();
+            return tree.intersect_leaf(
+                reader,
+                cell.offset,
+                &mut EveryPoint(visit),
+                &mut self.scratch,
+            );
+        }
+        BKDReader::enter_internal_node(cell.depth, &mut self.scratch)?;
+        let num_dims = tree.header.num_dims as usize;
+        let mut boxes = [0.0_f64; 4 * MAX_DIMS as usize];
+        reader.seek(SeekFrom::Start(cell.offset))?;
+        let node_size = index_node_size(tree.header.num_dims) as usize;
+        let offsets = reader.read_raw_with(node_size, |bytes| {
+            parse_children(bytes, num_dims, &mut boxes)
+        })?;
+        for (child, offset) in boxes.chunks_exact(2 * num_dims).zip(offsets) {
+            tree.check_child_offset(cell.offset, offset)?;
+            let (min, max) = child.split_at(num_dims);
+            self.cells.push(NearCell {
+                // No nearer than its parent, whatever the bound rounds to.
+                distance: (self.distance)(min, max).max(cell.distance),
+                offset,
+                depth: cell.depth + 1,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// An [`IntersectVisitor`] that hands every point of the leaf it is given to
+/// a closure.
+struct EveryPoint<'a>(&'a mut dyn FnMut(u64, &[f64]));
+
+impl IntersectVisitor for EveryPoint<'_> {
+    fn compare(&self, _cell: &AABB) -> CellRelation {
+        CellRelation::Crosses
+    }
+
+    /// Not called: no cell is `Inside`.
+    fn visit_inside(&mut self, _doc_id: u64) {}
+
+    fn visit(&mut self, doc_id: u64, point: &[f64]) {
+        (self.0)(doc_id, point)
+    }
 }
 
 /// Counts the walks and estimates of [`BKDReader`]s on this thread, for the
@@ -1984,6 +2195,7 @@ pub(crate) mod test_hooks {
     thread_local! {
         static WALKS: Cell<usize> = const { Cell::new(0) };
         static ESTIMATES: Cell<usize> = const { Cell::new(0) };
+        static NEAR_LEAVES: Cell<usize> = const { Cell::new(0) };
     }
 
     /// Count one call of `BKDReader::intersect`.
@@ -2004,6 +2216,16 @@ pub(crate) mod test_hooks {
     /// Calls of `BKDReader::estimate_point_count` on this thread so far.
     pub(crate) fn estimates() -> usize {
         ESTIMATES.with(Cell::get)
+    }
+
+    /// Count one leaf read nearest first.
+    pub(super) fn record_near_leaf() {
+        NEAR_LEAVES.with(|count| count.set(count.get() + 1));
+    }
+
+    /// Leaves read nearest first on this thread so far (Issue #2142).
+    pub(crate) fn near_leaves() -> usize {
+        NEAR_LEAVES.with(Cell::get)
     }
 }
 

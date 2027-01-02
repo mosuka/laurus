@@ -58,7 +58,7 @@ Lexical fields are indexed using an inverted index and support keyword-based que
 | **Float** | `FloatOption` | `add_float_field()` | 64-bit floating point; supports range queries |
 | **Boolean** | `BooleanOption` | `add_boolean_field()` | `true` / `false` |
 | **DateTime** | `DateTimeOption` | `add_datetime_field()` | UTC timestamp; supports range queries |
-| **Geo** | `GeoOption` | `add_geo_field()` | Latitude/longitude pair; supports radius and bounding box queries |
+| **Geo** | `GeoOption` | `add_geo_field()` | Latitude/longitude pair; supports radius, bounding box, nearest, polygon and polyline queries |
 | **Geo3d** | `Geo3dOption` | `add_geo3d_field()` | 3D ECEF Cartesian point (`x`, `y`, `z` in metres); supports 3D distance, bounding box, and k-NN queries. See [3D Geographic Search](geo3d.md). |
 | **Bytes** | `BytesOption` | `add_bytes_field()` | Raw binary data |
 
@@ -529,9 +529,9 @@ semantics with constant scoring — there is no per-match BM25 weighting).
 
 Geo and Geo3d fields accept `multi_valued = true` as well. Every point of
 a multi-valued geo field becomes its own entry in the field's BKD tree
-(2 dimensions for `Geo`, 3 for `Geo3d`), so distance and bounding-box
-queries — and, for `Geo3d`, nearest queries — match a document if **any**
-of its points satisfies the predicate. A document is reported once,
+(2 dimensions for `Geo`, 3 for `Geo3d`), so distance, bounding-box and
+nearest queries match a document if **any** of its points satisfies the
+predicate. A document is reported once,
 scored by its closest matching point (for the 2D bounding-box query, the
 point closest to the box centre). Under the `Dynamic` policy an array
 that mixes 2D and 3D objects, or numbers and objects, is rejected; each

@@ -1,5 +1,5 @@
 //! Issue #1869: on an index of several segments, `geo3d_nearest` returns the
-//! index's `k` nearest points, scored against the farthest of them, as on one
+//! index's `k` nearest points, with the scores they have on one
 //! segment. Each segment used to keep and score its own `k`, so a search
 //! returned up to `k` hits per segment, the nearest of each segment scoring
 //! 1.0.

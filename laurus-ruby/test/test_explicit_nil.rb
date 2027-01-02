@@ -127,7 +127,6 @@ class TestExplicitNil < Minitest::Test
        -> { Laurus::DateTimeRangeQuery.new("d", max: "2024-01-01").inspect }],
       ["DateTimeRangeQuery max:", -> { Laurus::DateTimeRangeQuery.new("d", min: "2024-01-01", max: nil).inspect },
        -> { Laurus::DateTimeRangeQuery.new("d", min: "2024-01-01").inspect }],
-      ["Geo3dNearestQuery initial_radius_m:", -> { nearest(initial_radius_m: nil) }, -> { nearest }],
       ["Geo3dNearestQuery max_radius_m:", -> { nearest(max_radius_m: nil) }, -> { nearest }],
       ["GeoPolygonQuery holes:", -> { Laurus::GeoPolygonQuery.within_polygon("g", SQUARE, holes: nil).inspect },
        -> { Laurus::GeoPolygonQuery.within_polygon("g", SQUARE).inspect }],

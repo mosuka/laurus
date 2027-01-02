@@ -1594,6 +1594,25 @@ impl Matcher for ConjunctionMatcher {
     }
 }
 
+/// How many documents `matcher` gives at most, as far as its clauses tell: a
+/// conjunction's [`cost`](Matcher::cost) is its clauses' sum, but it gives no
+/// more documents than any of them does, and an exclusion no more than its
+/// positive matcher (Issue #2142).
+pub(crate) fn most_docs(matcher: &dyn Matcher) -> u64 {
+    let any = matcher.as_any();
+    if let Some(conjunction) = any.downcast_ref::<ConjunctionMatcher>() {
+        let clauses = conjunction.matchers.iter();
+        clauses
+            .map(|clause| most_docs(clause.as_ref()))
+            .min()
+            .unwrap_or(0)
+    } else if let Some(exclusion) = any.downcast_ref::<ConjunctionNotMatcher>() {
+        most_docs(exclusion.positive.as_ref())
+    } else {
+        matcher.cost()
+    }
+}
+
 /// Whether one of `matchers` matches `doc_id`: each one behind it moves to
 /// it by its approximation, and one on it is asked whether it matches
 /// (Issue #579). The documents asked about with the same `matchers` ascend.

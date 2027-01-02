@@ -958,6 +958,8 @@ impl WasmIndex {
     /// * `k` - Number of nearest neighbours to return.
     /// * `limit` - Maximum number of results (default 10).
     /// * `offset` - Pagination offset (default 0).
+    /// * `max_radius_m` - The largest distance of a match in meters
+    ///   (default 1e10).
     ///
     /// # Returns
     ///
@@ -979,7 +981,6 @@ impl WasmIndex {
         k: f64,
         limit: Option<f64>,
         offset: Option<f64>,
-        initial_radius_m: Option<f64>,
         max_radius_m: Option<f64>,
     ) -> Result<JsValue, JsValue> {
         const CONTEXT: &str = "Index.searchGeo3dNearest";
@@ -991,7 +992,6 @@ impl WasmIndex {
             y,
             z,
             k,
-            initial_radius_m,
             max_radius_m,
         });
         let request = build_lexical_request(&query, limit, offset)?;
@@ -3119,15 +3119,15 @@ mod tests {
                 result,
             );
             let result = index
-                .search_geo3d_nearest(n("p"), 0.0, 0.0, 0.0, v, None, None, None, None)
+                .search_geo3d_nearest(n("p"), 0.0, 0.0, 0.0, v, None, None, None)
                 .await;
             check(&mut m, "Index.searchGeo3dNearest", "k", case, result);
             let result = index
-                .search_geo3d_nearest(n("p"), 0.0, 0.0, 0.0, 1.0, Some(v), None, None, None)
+                .search_geo3d_nearest(n("p"), 0.0, 0.0, 0.0, 1.0, Some(v), None, None)
                 .await;
             check(&mut m, "Index.searchGeo3dNearest", "limit", case, result);
             let result = index
-                .search_geo3d_nearest(n("p"), 0.0, 0.0, 0.0, 1.0, Some(10.0), Some(v), None, None)
+                .search_geo3d_nearest(n("p"), 0.0, 0.0, 0.0, 1.0, Some(10.0), Some(v), None)
                 .await;
             check(&mut m, "Index.searchGeo3dNearest", "offset", case, result);
             let triangle = || {
